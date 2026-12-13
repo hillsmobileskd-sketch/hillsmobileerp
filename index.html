@@ -198,6 +198,7 @@
 </div>
 <div id="app">
   <nav id="mainNav">
+<label style="display:block;padding:8px 14px;font-size:12px">Active Billing Firm<select id="firmSwitch" style="width:100%"></select></label>
     <div class="brand">iHILLS<span>Premium Apple Store</span></div>
     <button class="navbtn" data-view="dashboard">Dashboard</button>
     <button class="navbtn" data-view="newsale">New Sale</button>
@@ -207,7 +208,8 @@
     <button class="navbtn" data-view="customers">Customers</button>
     <button class="navbtn" data-view="search">🔎 Search (Name/Phone/IMEI)</button>
     <button class="navbtn" data-view="expenses">💵 Expenses</button>
-    <button class="navbtn" data-view="reports">Reports (Export)</button>
+    <button class="navbtn" data-view="gst">🧾 GST Summary</button>
+<button class="navbtn" data-view="reports">Reports (Export)</button>
     <button class="navbtn" data-view="settings">⚙ Settings</button>
     <div id="navStoreFooter" style="padding:10px;font-size:12px;color:#666;border-top:1px solid #eee;margin-top:8px"></div>
   </nav>
@@ -340,7 +342,8 @@ async function syncCollectionToCloud(name){
 function attachCloudListener(name){
   if(!currentStoreId) return;
   const colRef = fbDb.collection('stores').doc(currentStoreId).collection(name);
-  const unsub = colRef.onSnapshot(snap=>{
+  let pushed = false;
+  const unsub = colRef.onSnapshot({includeMetadataChanges:true}, snap=>{
     _applyingRemoteChange = true;
     try{
       let changed = false;
@@ -372,6 +375,9 @@ function attachCloudListener(name){
     } finally {
       _applyingRemoteChange = false;
     }
+    // Pehla upload tabhi, jab cloud ka data aa chuka ho (purana cache cloud ko overwrite na kare)
+    if(!pushed && !snap.metadata.fromCache){ pushed = true; syncCollectionToCloud(name); }
+  
   }, err=>{
     console.error('Cloud sync (listen) failed for '+name+':', err);
   });
@@ -382,7 +388,6 @@ function attachCloudSync(){
     attachCloudListener(name);
     // Also push once right away — this is what uploads a store's existing local-only
     // data into the cloud the very first time this feature runs for that store.
-    syncCollectionToCloud(name);
   });
   attachSettingsListener();
   syncSettingsToCloud();
@@ -1097,7 +1102,7 @@ async function askEditPin(actionLabel){
 }
 
 function purNoLabel(p){ return p && p.no ? 'PUR-'+String(p.no).padStart(4,'0') : '—'; }
-function invNoLabel(inv){ return inv && inv.no ? 'INV-'+String(inv.no).padStart(4,'0') : '—'; }
+function invNoLabel(inv){ if(inv&&inv.invNo) return inv.invNo; return inv && inv.no ? 'INV-'+String(inv.no).padStart(4,'0') : '—'; }
 
 // ---------- AUDIT TRAIL ----------
 // Logs who changed what, when, and the before/after snapshot — mainly for
@@ -1810,9 +1815,12 @@ function render(){
   else if(currentView==='customers') c.innerHTML = renderCustomers();
   else if(currentView==='search') c.innerHTML = renderSearch();
   else if(currentView==='expenses') c.innerHTML = renderExpenses();
+  else if(currentView==='gst') c.innerHTML = renderGst();
   else if(currentView==='reports') c.innerHTML = renderReports();
   else if(currentView==='settings') c.innerHTML = renderSettings();
   attachHandlers();
+  if(currentView==='gst') wireGst();
+  wireBilling();
   if(currentView==='purchase' && purchaseView==='suppliers' && !editingPurchaseId && viewingSupplierId){
     const s = DATA.suppliers.find(x=>x.id===viewingSupplierId);
     if(s) showSupplierLedger(s); else viewingSupplierId=null;
@@ -2169,6 +2177,7 @@ function renderNewSale(){
           <div class="field"><label>Mobile number * (primary ID)</label><input id="ncPhone" placeholder="10 digits" inputmode="numeric" pattern="[0-9]*" maxlength="13"></div>
           <div class="field"><label>Name *</label><input id="ncName"></div>
           <div class="field"><label>Address</label><input id="ncAddr"></div>
+<div class="field"><label>GSTIN (optional)</label><input id="ncGstin" maxlength="15"></div><div class="field"><label>State code (optional, UP = 09)</label><input id="ncState" maxlength="2" inputmode="numeric"></div>
         </div>
         <button class="btn" id="addNewCustBtn">Add customer & select</button>
       `}
@@ -3098,7 +3107,7 @@ function showCustomerLedger(c){
     try{
       // Pass this historical invoice directly — never touches the shared lastInvoiceData
       // that the New Sale screen's own "send image" button relies on.
-      const resendData = {cust:c, date:inv.date, no:inv.no, items:inv.items, subtotal:inv.subtotal, discount:inv.discount, total:inv.total, payments:inv.payments||[], due:inv.due||0, interstate:inv.interstate};
+      const resendData = {...inv, cust:c, date:inv.date, no:inv.no, items:inv.items, subtotal:inv.subtotal, discount:inv.discount, total:inv.total, payments:inv.payments||[], due:inv.due||0, interstate:inv.interstate};
       const blob = await generateInvoiceImageFile(resendData);
       if(!blob) return;
       const file = new File([blob], 'bill-'+inv.date+'.png', {type:'image/png'});
@@ -3135,14 +3144,14 @@ function showCustomerLedger(c){
   if(resendPrintBtn) resendPrintBtn.onclick=()=>{
     const inv = DATA.invoices.find(i=>i.id===resendPrintBtn.dataset.resendprint);
     if(!inv) return;
-    printInvoiceBill({cust:c, date:inv.date, no:inv.no, items:inv.items, subtotal:inv.subtotal, discount:inv.discount, total:inv.total, payments:inv.payments||[], due:inv.due||0, interstate:inv.interstate});
+    printInvoiceBill({...inv, cust:c, date:inv.date, no:inv.no, items:inv.items, subtotal:inv.subtotal, discount:inv.discount, total:inv.total, payments:inv.payments||[], due:inv.due||0, interstate:inv.interstate});
   };
 
   const resendWaPdfBtn = box.querySelector('[data-resendwapdf]');
   if(resendWaPdfBtn) resendWaPdfBtn.onclick=()=>{
     const inv = DATA.invoices.find(i=>i.id===resendWaPdfBtn.dataset.resendwapdf);
     if(!inv) return;
-    sendBillPdfWhatsApp({cust:c, date:inv.date, no:inv.no, items:inv.items, subtotal:inv.subtotal, discount:inv.discount, total:inv.total, payments:inv.payments||[], due:inv.due||0, interstate:inv.interstate}, c.phone);
+    sendBillPdfWhatsApp({...inv, cust:c, date:inv.date, no:inv.no, items:inv.items, subtotal:inv.subtotal, discount:inv.discount, total:inv.total, payments:inv.payments||[], due:inv.due||0, interstate:inv.interstate}, c.phone);
   };
 }
 
@@ -3232,6 +3241,251 @@ function renderGlobalSearchResults(q, from, to){
 }
 
 // ---------- REPORTS (View on-screen, or Export as Excel/CSV or PDF) ----------
+// ---------- GST SUMMARY (Input vs Output) ----------
+let gstMonth = null;
+// Price GST-inclusive maana gaya hai. Returns {taxable, igst, cgst, sgst, tax}
+function gstSplit(amount, rate, interstate){
+  const taxable = amount/(1+rate/100), tax = amount-taxable;
+  return {taxable, tax, igst:interstate?tax:0, cgst:interstate?0:tax/2, sgst:interstate?0:tax/2};
+}
+function gstAdd(t, x, sign){ ['taxable','tax','igst','cgst','sgst'].forEach(k=>t[k]+=sign*x[k]); }
+function gstData(month){
+  const zero = ()=>({taxable:0,tax:0,igst:0,cgst:0,sgst:0});
+  const out = zero(), inp = zero(), sales = [], buys = [], returns = []; let other = 0;
+  const anyGst = allFirms().some(f=>f.gst);
+  const skip = inv => anyGst && inv.firmId && !firmOf(inv).gst;
+  const defRate = Number(DATA.settings.gstRate)||18;
+  const inMonth = d => String(d||'').slice(0,7)===month;
+  const ratio = inv => { const g=(inv.items||[]).reduce((s,i)=>s+i.price*i.qty,0); return g>0 ? Math.max(0,g-(Number(inv.discount)||0))/g : 1; };
+  const rateOf = it => it && it.gstRate!=null ? Number(it.gstRate) : defRate;
+  const interOf = inv => inv.interstate!=null ? !!inv.interstate : !!DATA.settings.gstInterstate;
+  DATA.invoices.filter(i=>inMonth(i.date)).forEach(inv=>{
+    if(skip(inv)){ other += Number(inv.total)||0; return; }
+    const t = zero();
+    (inv.items||[]).forEach(it=>gstAdd(t, gstSplit(it.price*it.qty*ratio(inv), rateOf(it), interOf(inv)), 1));
+    gstAdd(out, t, 1);
+    sales.push({rec:inv, party:DATA.customers.find(c=>c.id===inv.customerId), t});
+  });
+  (DATA.returns||[]).filter(r=>inMonth(r.date)).forEach(r=>{
+    const inv = DATA.invoices.find(i=>i.id===r.invoiceId); if(!inv || skip(inv)) return;
+    const it = (inv.items||[]).find(i=>i.ref===r.ref);
+    const t = gstSplit(Number(r.refundAmount)||0, rateOf(it), interOf(inv));
+    gstAdd(out, t, -1); returns.push({rec:r, t});
+  });
+  DATA.purchases.filter(p=>inMonth(p.date)).forEach(p=>{
+    const t = zero(); const sup = DATA.suppliers.find(x=>x.id===p.supplierId);
+    (p.items||[]).forEach(it=>gstAdd(t, gstSplit(it.purchasePrice*it.qty, Number(it.gstRate)||0, !!p.interstate), 1));
+    if(!p.noItc) gstAdd(inp, t, 1);
+    buys.push({rec:p, party:sup, t});
+  });
+  return {out, inp, sales, buys, returns, other};
+}
+function renderGst(){
+  if(!gstMonth) gstMonth = today().slice(0,7);
+  const d = gstData(gstMonth), net = d.out.tax - d.inp.tax;
+  const box = (label,v,color)=>`<div class="card"><div class="sub" style="margin:0">${label}</div><div style="font-size:24px;font-weight:800;color:${color}">${fmt(v)}</div></div>`;
+  const line = (n,t)=>`<tr><td>${n}</td><td>${fmt(t.taxable)}</td><td>${fmt(t.cgst)}</td><td>${fmt(t.sgst)}</td><td>${fmt(t.igst)}</td><td><b>${fmt(t.tax)}</b></td></tr>`;
+  const gstinCell = (p,kind)=> p ? `<button class="btn outline sm" data-gstin="${kind}:${esc(p.id)}">${esc(p.gstin||'+ GSTIN')}</button>` : '—';
+  const scroll = h=>`<div style="overflow-x:auto"><table>${h}</table></div>`;
+  return `<h1>GST Summary</h1>
+  <div class="sub">Sale par Output GST, purchase par Input GST. Rate GST-inclusive maane gaye hain.</div>
+  ${d.other?`<div class="notice">Non-GST firm ki sale: <b>${fmt(d.other)}</b> (neeche ke hisaab mein shamil nahi). Agar woh firm aapke hi PAN par hai, to is par bhi GST banta hai. CA se confirm karein.</div>`:''}
+  <input type="month" id="gstMonthInput" value="${gstMonth}" style="max-width:200px">
+  <button class="btn sm" id="gstCsvBtn">CA ke liye Excel (CSV)</button>
+  <div class="grid4" style="margin-top:12px">
+    ${box('Output GST (Sale)', d.out.tax, '#a15c00')}${box('Input GST (Purchase)', d.inp.tax, '#1b7a3d')}
+    ${box(net>=0?'Andaazan GST dena':'Andaazan ITC bacha', Math.abs(net), net>=0?'#b3261e':'#1b7a3d')}
+  </div>
+  <div class="card">${scroll(`<tr><th></th><th>Taxable</th><th>CGST</th><th>SGST</th><th>IGST</th><th>Kul GST</th></tr>${line('Output (returns ghata kar)',d.out)}${line('Input (ITC)',d.inp)}`)}
+    <div class="sub" style="margin:8px 0 0">Yeh andaaza hai, return file karne se pehle GSTR-2B se milayein aur CA se check karwayein. Pichhle mahine ka bacha ITC isme shamil nahi.</div></div>
+  <div class="card"><b>Purchase register</b><div class="sub" style="margin:4px 0">"ITC" se tick hataayein agar supplier ne pakka GST bill nahi diya.</div>
+  ${d.buys.length?scroll(`<tr><th>Date</th><th>Supplier</th><th>Bill</th><th>GSTIN</th><th>GST</th><th>ITC</th><th>IGST</th></tr>`+d.buys.map(b=>`<tr><td>${esc(b.rec.date)}</td><td>${esc(b.party?b.party.name:'—')}</td><td>${esc(b.rec.supplierInvoiceNo||'—')}</td><td>${gstinCell(b.party,'s')}</td><td>${fmt(b.t.tax)}</td><td><input type="checkbox" data-itc="${esc(b.rec.id)}" ${b.rec.noItc?'':'checked'}></td><td><input type="checkbox" data-pinter="${esc(b.rec.id)}" ${b.rec.interstate?'checked':''}></td></tr>`).join('')):'<div class="empty">Is mahine koi purchase nahi.</div>'}</div>
+  <div class="card"><b>Sale register</b>
+  ${d.sales.length?scroll(`<tr><th>Date</th><th>Bill</th><th>Customer</th><th>GSTIN (B2B)</th><th>Taxable</th><th>GST</th></tr>`+d.sales.map(x=>`<tr><td>${esc(x.rec.date)}</td><td>${esc(invNoLabel(x.rec))}</td><td>${esc(x.party?x.party.name:'—')}</td><td>${gstinCell(x.party,'c')}</td><td>${fmt(x.t.taxable)}</td><td>${fmt(x.t.tax)}</td></tr>`).join('')):'<div class="empty">Is mahine koi sale nahi.</div>'}</div>`;
+}
+function wireGst(){
+  const m = document.getElementById('gstMonthInput');
+  if(m) m.onchange = ()=>{ gstMonth = m.value || null; render(); };
+  document.querySelectorAll('[data-itc]').forEach(el=>el.onchange=async ()=>{
+    const p = DATA.purchases.find(x=>x.id===el.dataset.itc); p.noItc = !el.checked; await saveData(); render(); });
+  document.querySelectorAll('[data-pinter]').forEach(el=>el.onchange=async ()=>{
+    const p = DATA.purchases.find(x=>x.id===el.dataset.pinter); p.interstate = el.checked; await saveData(); render(); });
+  document.querySelectorAll('[data-gstin]').forEach(b=>b.onclick=async ()=>{
+    const [kind,id] = b.dataset.gstin.split(':');
+    const party = (kind==='s'?DATA.suppliers:DATA.customers).find(x=>x.id===id);
+    const v = await uiPrompt(party.name+' ka GSTIN:', party.gstin||''); if(v===null) return;
+    const g = v.trim().toUpperCase();
+    if(g && !/^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]{3}$/.test(g)){ uiAlert('GSTIN 15 akshar ka sahi format mein daalein.'); return; }
+    party.gstin = g; await saveData(); render(); });
+  const csv = document.getElementById('gstCsvBtn');
+  if(csv) csv.onclick = ()=>{
+    const d = gstData(gstMonth), r = n=>Math.round(n*100)/100;
+    const row = (type,date,no,p,t,sign,itc)=>[type,date,no,p?p.name:'',p&&p.gstin||'',r(sign*t.taxable),r(sign*t.cgst),r(sign*t.sgst),r(sign*t.igst),r(sign*t.tax),itc];
+    downloadCSV('gst-'+gstMonth+'.csv', [['Type','Date','Bill No','Party','GSTIN','Taxable','CGST','SGST','IGST','GST','ITC'],
+      ...d.sales.map(x=>row('Sale',x.rec.date,invNoLabel(x.rec),x.party,x.t,1,'')),
+      ...d.returns.map(x=>row('Sale Return',x.rec.date,'',null,x.t,-1,'')),
+      ...d.buys.map(x=>row('Purchase',x.rec.date,x.rec.supplierInvoiceNo||'',x.party,x.t,1,x.rec.noItc?'No':'Yes'))]);
+  };
+}
+
+// ---------- MULTI-FIRM & BILL TEMPLATES ----------
+const PAPERS = {a4:'A4 Full Page', a5:'A5 Bill-Book'}; let salePaper = null;
+const ROYAL_TERMS = ['Warranty is provided directly by the brand’s Authorized Service Center as per company policy.','Physical damage, liquid damage, burn or unauthorised repair is not covered under warranty.','Goods once sold / box once opened will not be returned or exchanged.','Original invoice is mandatory for any warranty claim.','Please check the handset, IMEI and accessories before leaving the counter.','E. & O.E.','All disputes are subject to local jurisdiction only.'].join('\n');
+let saleDesign = null, editFirmId = 'main';
+function allFirms(){
+  const S = DATA.settings, list = S.firms||[];
+  const base = {id:'main', name:S.businessName||'Mobile Shop', address:S.shopAddress, phone:S.invoicePhone, gstin:S.gstin, logo:S.logoDataUrl, terms:S.invoiceTerms, upi:S.upiId, gst:!!S.gstEnabled};
+  const m = list.find(f=>f.id==='main') || {};
+  return [{...base, ...m, gst:m.gst!==undefined?m.gst:base.gst}, ...list.filter(f=>f.id!=='main')];
+}
+function firmOf(inv){ const a=allFirms(); return a.find(f=>f.id===((inv&&inv.firmId)||'main'))||a[0]; }
+function withFirm(inv, fn){
+  const S = DATA.settings, f = firmOf(inv), old = {};
+  const map = {businessName:f.name, shopAddress:f.address, invoicePhone:f.phone, gstin:f.gst?f.gstin:'', logoDataUrl:f.logo, invoiceTerms:f.terms, upiId:f.upi};
+  for(const k in map){ old[k]=S[k]; S[k]=map[k]||''; }
+  try{ return fn(); } finally{ Object.assign(S, old); }
+}
+const BILL_DESIGNS = {classic:'Tally/Busy Classic', modern:'Royal Showroom (colour)', compact:'3-inch Receipt'};
+const BILL_FLAGS = {gst:'GST breakup (GST bill par zaroori)', hsn:'HSN code (GST bill par zaroori)', imei:'IMEI', disc:'Discount column', summary:'HSN/slab summary', words:'Amount in words', pay:'Payment details', upi:'UPI QR', terms:'Terms & warranty', sign:'Stamp & signature'};
+function buildBill(inv, design){
+  const f = firmOf(inv), S = DATA.settings, show = k => (S.billShow||{})[k]!==false;
+  const c = inv.cust||{}, items = inv.items||[], gross = items.reduce((a,i)=>a+i.price*i.qty,0);
+  const ratio = gross>0 ? Math.max(0,gross-(Number(inv.discount)||0))/gross : 1;
+  const inter = !!inv.interstate, tax = f.gst && show('gst'), n = v => (Math.round(v*100)/100).toFixed(2);
+  const slabs = {};
+  const lines = items.map((it,i)=>{
+    const rate = f.gst ? Number(it.gstRate ?? S.gstRate ?? 18) : 0, total = it.price*it.qty*ratio, val = total/(1+rate/100), t = total-val;
+    const key = (it.hsnCode||'—')+'|'+rate; slabs[key] = slabs[key]||{val:0,t:0}; slabs[key].val+=val; slabs[key].t+=t;
+    return {i:i+1, it, rate, total, val, t, unit:it.price/(1+rate/100), disc:(it.price*it.qty-total)/(1+rate/100),
+      name:esc(it.name)+(it.type==='mobile'&&show('imei')?' '+imeiParenLabel(it.ref):'')};
+  });
+  const pays = (inv.payments||[]).map(p=>esc(p.mode+' '+fmt(p.amount)+(p.financerName?' ('+p.financerName+')':'')+(p.exImei?' ('+[p.exBrand,p.exModel,'IMEI '+p.exImei].join(' ')+')':''))).join(', ');
+  const title = f.gst ? 'TAX INVOICE' : 'INVOICE';
+  const qr = show('upi')&&f.upi ? `<img width="90" height="90" src="${qrImgUrl(`upi://pay?pa=${encodeURIComponent(f.upi)}&pn=${encodeURIComponent(f.name)}&am=${inv.due>0?inv.due:inv.total}&cu=INR`,270)}"><div>Scan &amp; Pay</div>` : '';
+  const head = `<b class="big">${esc(f.name)}</b><br>${esc(f.address||'')}<br>Ph: ${esc(f.phone||'')}${f.gst?`<br>GSTIN: ${esc(f.gstin||'')} | State: ${esc(f.stateCode||'')} ${esc(f.state||'')}`:''}`;
+  const meta = `<b class="big">${title}</b><br>No: ${esc(invNoLabel(inv))}<br>Date: ${esc(inv.date)}`;
+  const totals = `<div class="r"><b>Total: ${fmt(inv.total)}</b>${inv.due>0?`<br>Balance due: ${fmt(inv.due)}`:''}</div>${show('words')?`<div>Rupees ${numToWordsIndian(inv.total)} Only</div>`:''}${show('pay')&&pays?`<div>Payment: ${pays}</div>`:''}`;
+  const terms = show('terms') ? `<div style="white-space:pre-line">${esc(f.terms||DEFAULT_INVOICE_TERMS)}</div>` : '';
+  if(design==='compact') return `<div class="bill compact"><center>${head}<br>${meta}</center><div>${esc(c.name)} ${esc(c.phone)}${c.gstin?'<br>GSTIN: '+esc(c.gstin):''}</div>
+    <table><tr><th>Item</th><th>Qty</th><th>Amt</th></tr>${lines.map(l=>`<tr><td>${l.name}${f.gst&&show('hsn')?'<br>HSN '+esc(l.it.hsnCode||'—'):''}</td><td>${l.it.qty}</td><td>${n(l.total)}</td></tr>`).join('')}</table>
+    ${tax?Object.entries(slabs).map(([k,v])=>{const r=k.split('|')[1];return `<div>${inter?`IGST ${r}%: ${n(v.t)}`:`CGST ${r/2}%: ${n(v.t/2)} | SGST ${r/2}%: ${n(v.t/2)}`}</div>`}).join(''):''}${totals}<center>${qr}</center>${terms}</div>`;
+  const th = ['S.No.','Description of Goods', ...(show('hsn')?['HSN']:[]), 'Qty', tax?'Rate (Taxable)':'Rate', ...(show('disc')?['Disc.']:[]), ...(tax?['Taxable Value', ...(inter?['IGST']:['CGST','SGST'])]:[]), 'Total'];
+  const rows = lines.map(l=>`<tr>${[l.i, l.name, ...(show('hsn')?[esc(l.it.hsnCode||'—')]:[]), l.it.qty, n(tax?l.unit:l.it.price), ...(show('disc')?[n(tax?l.disc:l.it.price*l.it.qty-l.total)]:[]), ...(tax?[n(l.val), ...(inter?[l.rate+'%<br>'+n(l.t)]:[l.rate/2+'%<br>'+n(l.t/2), l.rate/2+'%<br>'+n(l.t/2)])]:[]), n(l.total)].map(x=>`<td>${x}</td>`).join('')}</tr>`).join('');
+  const sum = tax&&show('summary') ? `<table><tr><th>HSN</th><th>GST%</th><th>Taxable</th>${inter?'<th>IGST</th>':'<th>CGST</th><th>SGST</th>'}<th>Total Tax</th></tr>${Object.entries(slabs).map(([k,v])=>{const [h,r]=k.split('|');return `<tr><td>${esc(h)}</td><td>${r}%</td><td>${n(v.val)}</td>${inter?`<td>${n(v.t)}</td>`:`<td>${n(v.t/2)}</td><td>${n(v.t/2)}</td>`}<td>${n(v.t)}</td></tr>`}).join('')}</table>` : '';
+  if(design==='modern'){
+    const taxable = lines.reduce((a,l)=>a+l.val,0), gtax = lines.reduce((a,l)=>a+l.t,0), r2 = v=>Math.round(v*100)/100;
+    const base = tax?taxable:gross*ratio, half = r2(gtax/2);
+    const round = r2(inv.total - r2(base) - (tax?(inter?r2(gtax):2*half):0));
+    const pays = inv.payments||[], qty = items.reduce((a,i)=>a+Number(i.qty||0),0);
+    const extra = pays.map(p=>p.mode==='Finance'?`Financer: ${esc(p.financerName||'')} (${esc(p.tenureMonths||'')} EMI)`:p.mode==='Exchange'?`Exchange: ${esc((p.exBrand||'')+' '+(p.exModel||''))}, IMEI ${esc(p.exImei||'')}`:'').filter(Boolean).join('<br>');
+    const cols = ['Sr. No.','Description of Goods','HSN','Qty','Rate','Disc.', ...(tax?['Taxable','GST%',...(inter?['IGST']:['CGST','SGST'])]:[]),'Total'];
+    const gr = lines.map(l=>[l.i,l.name,show('hsn')?esc(l.it.hsnCode||'—'):'',l.it.qty,n(tax?l.unit:l.it.price),show('disc')?n(tax?l.disc:l.it.price*l.it.qty-l.total):'',...(tax?[n(l.val),l.rate+'%',...(inter?[n(l.t)]:[n(l.t/2),n(l.t/2)])]:[]),n(l.total)]);
+    const foot = ['','Total','',qty+' NOS','', '', ...(tax?[n(taxable),'',...(inter?[n(gtax)]:[n(half),n(half)])]:[]), n(inv.total)];
+    const cells = (a,t='td')=>`<tr>${a.map(x=>`<${t}>${x}</${t}>`).join('')}</tr>`;
+    const kv = (a,b,c='')=>`<div class="kv ${c}"><span>${a}</span><span>${b}</span></div>`;
+    const social = buildSocialQRRowHTML(48);
+    return `<div class="sheet">
+    <div class="brand"><div class="shopbox">${f.logo?`<img src="${f.logo}">`:''}<div><div class="shop">${esc(f.name)}</div><div>${esc(f.address||'')}</div><div>${f.phone?'Phone: '+esc(f.phone):''}${f.email?' | '+esc(f.email):''}</div>${f.gst?`<div><b>GSTIN: ${esc(f.gstin||'')}</b>${f.stateCode?' | State: '+esc(f.stateCode):''}</div>`:''}</div></div>
+      <div class="meta"><div class="title">${f.gst?'TAX INVOICE':'BILL OF SUPPLY'}</div><div class="small">ORIGINAL FOR RECIPIENT</div><div>No: <b>${esc(invNoLabel(inv))}</b></div><div>Date: ${esc(inv.date)}</div><div>Mode: ${esc(pays.map(p=>p.mode).join(' + ')||'Due')}</div></div></div>
+    <div class="g cust"><div>${kv('Customer','<b>'+esc(c.name)+'</b>')}${kv('Mobile',esc(c.phone))}${kv('Address',esc(c.address||'—'))}</div><div>${kv('GSTIN',esc(c.gstin||'—'))}${kv('Place of Supply',esc(c.stateCode||(inter?'Other state':f.stateCode||'—')))}${show('pay')&&extra?`<div class="small">${extra}</div>`:''}</div></div>
+    <table class="items">${cells(cols,'th')}${gr.map(a=>cells(a)).join('')}${cells(cols.map(()=>'')).replace('<tr>','<tr class="fill">')}${cells(foot).replace('<tr>','<tr class="tot">')}</table>
+    ${show('summary')?sum:''}
+    <div class="g foot">
+      <div>${show('terms')?`<h4>Terms &amp; Conditions</h4><ol>${String(f.terms||ROYAL_TERMS).split('\n').filter(x=>x.trim()).map(x=>`<li>${esc(x.replace(/^\d+[.)]\s*/,''))}</li>`).join('')}</ol>`:''}${social}</div>
+      <div>${show('words')?`<h4>Amount in Words</h4><div class="pad"><b>Rupees ${numToWordsIndian(inv.total)} Only</b></div>`:''}
+        ${kv('Subtotal',n(tax?taxable+lines.reduce((a,l)=>a+l.disc,0):gross))}${show('disc')?kv('Discount','- '+n(tax?lines.reduce((a,l)=>a+l.disc,0):gross-base)):''}${tax?kv('Taxable Amount',n(taxable))+(inter?kv('IGST',n(gtax)):kv('CGST',n(half))+kv('SGST',n(half))):''}${kv('Round Off',n(round))}${kv('Grand Total',fmt(inv.total),'grand')}${kv('Paid',fmt(Math.max(0,inv.total-(inv.due||0))))}${kv('Balance Due',fmt(inv.due||0))}
+        ${show('sign')?`<div class="signs"><div class="line">Customer Signature</div><div>For <b>${esc(f.name)}</b><div class="seal">${buildInvoiceStampSVG(f.name)}${S.signatureDataUrl?`<img src="${S.signatureDataUrl}">`:''}</div><div class="line">Authorized Signatory</div></div></div>`:''}</div>
+    </div></div>`;
+  }
+  return `<div class="bill ${design}"><div class="flex box"><div>${f.logo?`<img src="${f.logo}" style="height:46px"><br>`:''}${head}</div><div class="r">${meta}</div></div>
+    <div class="box"><b>Bill To:</b> ${esc(c.name)} | ${esc(c.phone)} | ${esc(c.address||'')}${c.gstin?' | GSTIN: '+esc(c.gstin):''}${f.gst?`<br>Place of Supply (State code): ${esc(c.stateCode||(inter?'Other state':f.stateCode||''))}`:''}</div>
+    <table><tr>${th.map(x=>`<th>${x}</th>`).join('')}</tr>${rows}</table><div class="box">${totals}</div>${sum}
+    <div class="flex box"><div>${qr}${terms}</div>${show('sign')?`<div class="r">For ${esc(f.name)}<div style="position:relative;width:150px;height:80px">${buildInvoiceStampSVG(f.name)}</div>Authorised Signatory</div>`:''}</div></div>`;
+}
+function printInvoiceBill(inv){
+  const w = window.open('', '_blank');
+  if(!w){ uiAlert('Please allow popups to print/save the bill as PDF'); return; }
+  const d = saleDesign || DATA.settings.billDesign || 'modern';
+  const a5 = (salePaper || DATA.settings.paperSize) === 'a5', thermal = d==='compact';
+  const body = withFirm(inv, ()=>buildBill(inv,d));
+  w.document.write(`<!DOCTYPE html><meta charset="UTF-8"><title>${esc(invNoLabel(inv))}</title><style>
+  @page{size:${thermal?'80mm auto':a5?'A5':'A4'};margin:${thermal?'3mm':a5?'7mm':'10mm'}}
+  *{box-sizing:border-box;-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important}
+  body{font:11px 'Segoe UI',Arial,sans-serif;margin:0;background:#8b90a0;color:#161B2E}
+  .page{margin:12px auto;background:#fff;width:${thermal?'74mm':'680px'};max-width:680px;${a5&&!thermal?'zoom:.74;':''}}
+  @media print{body{background:#fff}.page{margin:0 auto}}
+  table{width:100%;border-collapse:collapse}th,td{border:1px solid #1e293b;padding:4px 3px;text-align:left;vertical-align:top}
+  tr,.foot{break-inside:avoid}
+  .flex{display:flex;justify-content:space-between;gap:12px}.r{text-align:right}.big{font-size:16px}
+  .bill{padding:2mm}.box{border:1px solid #000;padding:6px}.compact{font-size:10px}.compact th,.compact td{border:0;border-bottom:1px dashed #000}
+  .inv-stamp-svg{width:74px;height:74px}
+  .sheet{border:1.5px solid #1e293b}.sheet>*{border-bottom:1px solid #1e293b}.sheet>:last-child{border-bottom:0}
+  .brand{display:grid;grid-template-columns:1fr 185px;color:#fff;background:linear-gradient(120deg,#161B2E 60%,#2b3a6b);border-top:5px solid #D4AF37}
+  .meta{text-align:right;padding:8px;border-left:2px solid #D4AF37}.title{font-size:15px;font-weight:800;color:#F1D373}
+  .g{display:grid}.g>div+div{border-left:1px solid #1e293b}.brand{grid-template-columns:1.7fr 1fr;border-top:4px solid #D4AF37}
+  .shopbox{display:flex;align-items:center;gap:10px;padding:10px}.shopbox img{max-width:80px;max-height:60px;background:#fff;border-radius:8px;padding:4px}
+  .shop{font-size:21px;font-weight:800;color:#F1D373}.small{font-size:9.5px;padding:3px 7px}
+  .cust{grid-template-columns:1fr 1fr}h4{margin:0;padding:4px 7px;background:#f8efd2;color:#161B2E;border-bottom:1px solid #1e293b;border-top:1px solid #cbd5e1}
+  .kv{display:flex;justify-content:space-between;gap:8px;padding:3px 7px;border-bottom:1px solid #e2e8f0}.kv span:last-child{text-align:right}.cust .kv{justify-content:flex-start}.cust .kv span:first-child{min-width:90px}
+  .sheet .items{height:130px;min-height:130px;font-size:10px}
+.items th{background:#dfe4f5}.items th:first-child,.items td:first-child{border-left:0}.items th:last-child,.items td:last-child{border-right:0}
+  .items tr>*{border-top:0;border-bottom:0;height:1px}.items th{border-bottom:1px solid #1e293b}.items tr.fill td{height:auto}.items tr.tot td{background:#2b3150;color:#F1D373;font-weight:800;border-top:1px solid #1e293b}
+  .foot{grid-template-columns:1fr 1fr}.foot ol{margin:4px 0;padding-left:18px;font-size:9.5px}
+  .pay{text-align:center}.pay img{width:88%;max-width:190px;margin:10px auto 4px;display:block}
+  .pad{padding:5px 7px}.grand{background:#161B2E;color:#F1D373;font-size:13.5px;font-weight:800;padding:7px}
+  .sign{text-align:center}.seal{position:relative;height:66px}.seal svg{position:absolute;left:50%;margin-left:-37px;top:2px}.seal img{position:absolute;right:10px;bottom:4px;max-height:42px}
+  .inv-qr-row{display:flex;justify-content:center;gap:16px;padding:8px 5px;text-align:center;font-size:9px;font-weight:700}.inv-qr-img{display:block;margin:auto}
+  .signs{display:flex;align-items:flex-end;gap:8px;padding:6px 8px;text-align:center}.line{border-top:1px solid #1e293b;padding-top:2px}.signs>div{flex:1}.signs .line{min-width:0;font-size:10px}
+  </style><div class="page">${body}</div><script>onload=()=>setTimeout(()=>print(),700)<\/script>`);
+  w.document.close();
+}
+function wireBilling(){
+  const S = DATA.settings, $ = id => document.getElementById(id);
+  const sw = $('firmSwitch');
+  sw.innerHTML = allFirms().map(f=>`<option value="${f.id}" ${f.id===(S.activeFirmId||'main')?'selected':''}>${esc(f.name)}${f.gst?' (GST)':''}</option>`).join('');
+  sw.onchange = async ()=>{ S.activeFirmId = sw.value; await saveData(); render(); };
+  const opts = sel => Object.entries(BILL_DESIGNS).map(([k,v])=>`<option value="${k}" ${k===sel?'selected':''}>${v}</option>`).join('');
+  if(currentView==='newsale'){
+    const sel = document.createElement('select'); sel.innerHTML = opts(saleDesign||S.billDesign||'modern');
+    sel.onchange = ()=>saleDesign = sel.value;
+    $('content').prepend(Object.assign(document.createElement('div'),{className:'card',innerHTML:`<b>Billing: ${esc(firmOf({firmId:S.activeFirmId}).name)}</b> · Bill design: `}));
+    $('content').firstChild.append(sel);
+    const ps = document.createElement('select'); ps.innerHTML = Object.entries(PAPERS).map(([k,v])=>`<option value="${k}" ${k===(salePaper||S.paperSize||'a4')?'selected':''}>${v}</option>`).join('');
+    ps.onchange = ()=>salePaper = ps.value; $('content').firstChild.append(' Size: ', ps);
+  }
+  if(currentView!=='settings') return;
+  const f = editFirmId==='new' ? {id:'new'} : firmOf({firmId:editFirmId});
+  const F = {name:'Firm name',address:'Address',phone:'Phone',gstin:'GSTIN',stateCode:'State code (09)',state:'State name',tagline:'Tagline',email:'Email',prefix:'Invoice prefix (max 12, e.g. HM/26-27/)',startNo:'Pehla number (sirf nayi firm)'};
+  const card = document.createElement('div'); card.className = 'card';
+  card.innerHTML = `<b>Billing Firms</b><br><select id="fPick">${allFirms().map(x=>`<option value="${x.id}" ${x.id===f.id?'selected':''}>${esc(x.name)}</option>`).join('')}<option value="new" ${f.id==='new'?'selected':''}>+ Nayi firm</option></select>
+    <div class="row">${Object.entries(F).map(([k,l])=>`<div class="field"><label>${l}</label><input data-f="${k}" value="${esc(f[k]||'')}"></div>`).join('')}</div>
+    <label><input type="checkbox" id="fGst" style="width:auto" ${f.gst?'checked':''}> GST registered firm</label><br>
+    <label>Logo <input type="file" id="fLogo" accept="image/*"></label><br><label>Terms & Conditions<textarea id="fTerms" rows="4" style="width:100%">${esc(f.terms||'')}</textarea></label>
+    <button class="btn sm" id="fSave">Save firm</button>
+    <hr><b>Bill Print Control</b><br><label>Paper size <select id="bPaper">${Object.entries(PAPERS).map(([k,v])=>`<option value="${k}" ${k===(S.paperSize||'a4')?'selected':''}>${v}</option>`).join('')}</select></label><br><label>Default design <select id="bDesign">${opts(S.billDesign||'modern')}</select></label><br>
+    ${Object.entries(BILL_FLAGS).map(([k,l])=>`<label style="display:inline-block;margin:4px 12px 4px 0"><input type="checkbox" style="width:auto" data-show="${k}" ${(S.billShow||{})[k]!==false?'checked':''}> ${l}</label>`).join('')}`;
+  $('content').append(card);
+  let logo = f.logo||'';
+  $('fPick').onchange = e=>{ editFirmId = e.target.value; render(); };
+  $('fLogo').onchange = e=>{ const img = new Image(); img.onload = ()=>{ const k = Math.min(1,240/img.width), cv = document.createElement('canvas'); cv.width=img.width*k; cv.height=img.height*k; cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height); logo = cv.toDataURL('image/png'); }; img.src = URL.createObjectURL(e.target.files[0]); };
+  $('fSave').onclick = async ()=>{
+    const x = {...(S.firms||[]).find(o=>o.id===f.id), id:f.id==='new'?uid('firm'):f.id, gst:$('fGst').checked, logo, terms:$('fTerms').value};
+    card.querySelectorAll('[data-f]').forEach(i=>x[i.dataset.f]=i.value.trim());
+    if(!x.name) return uiAlert('Firm name zaroori hai.');
+    if(x.prefix.length>12) return uiAlert('Prefix 12 akshar tak rakhein (GST bill number max 16).');
+    if(x.id!=='main' && !x.prefix) return uiAlert('Nayi firm ka alag prefix daalein.');
+    if(allFirms().some(o=>o.id!==x.id && (o.prefix||'')===x.prefix && x.prefix)) return uiAlert('Yeh prefix doosri firm mein hai.');
+    const list = [...(S.firms||[]).filter(o=>o.id!==x.id), x];
+    if(new Blob([JSON.stringify({...settingsBundle(), settings:{...S, firms:list}})]).size > 900000) return uiAlert('Settings ka size cloud limit ke paas hai. Chhota logo lagayein.');
+    S.firms = list; editFirmId = x.id;
+    logAudit('edit','firm',x.id,'Billing firm save: '+x.name,null,null);
+    await saveData(); render();
+  };
+  $('bPaper').onchange = async e=>{ S.paperSize = e.target.value; await saveData(); };
+  $('bDesign').onchange = async e=>{ S.billDesign = e.target.value; await saveData(); };
+  card.querySelectorAll('[data-show]').forEach(i=>i.onchange=async ()=>{ S.billShow = {...S.billShow, [i.dataset.show]:i.checked}; await saveData(); });
+}
+
 function renderReports(){
   const rangeLabel = (reportFrom||reportTo) ? `${reportFrom||'…'} to ${reportTo||'…'}` : 'All Time';
   return `
@@ -3722,7 +3976,7 @@ function exportAccessoryFolder(category, format){
 // If an item has no gstRate set (older stock added before this feature), it falls
 // back to the shop's default GST rate from Settings.
 function invoiceGstSlabs(inv){
-  if(!DATA.settings || !DATA.settings.gstEnabled) return null;
+  if(!DATA.settings || !firmOf(inv).gst) return null;
   const items = inv.items||[];
   if(!items.length) return null;
   const grossTotal = items.reduce((s,it)=>s+it.price*it.qty,0);
@@ -3754,7 +4008,8 @@ function invoiceGstSlabs(inv){
   return {rows, totalTaxable, totalTax, interstate};
 }
 
-function buildResendInvoiceText(inv, cust, isReprint){
+function buildResendInvoiceText(inv,cust,isReprint){ return withFirm(inv,()=>resendText_(inv,cust,isReprint)); }
+function resendText_(inv, cust, isReprint){
   const gs = invoiceGstSlabs(inv);
   let text = `iHILLS — Bill${isReprint?' (reprint)':''}\n`;
   if(inv.no) text += `Invoice No: ${invNoLabel(inv)}\n`;
@@ -3828,7 +4083,8 @@ function buildPaymentQRHTML(inv, size){
     </div>
   `;
 }
-function buildInvoiceImageHTML(inv){
+function buildInvoiceImageHTML(inv){ return withFirm(inv,()=>imageHTML_(inv)); }
+function imageHTML_(inv){
   const gs = invoiceGstSlabs(inv);
   const bizName = DATA.settings.businessName || 'Mobile Shop';
   const rows = inv.items.map(it=>{
@@ -3992,7 +4248,7 @@ function buildInvoiceStampSVG(bizName){
     <text x="80" y="88" text-anchor="middle" font-size="15" font-weight="800" fill="#9C7A1E">★ AUTHORIZED ★</text>
   </svg>`;
 }
-function printInvoiceBill(inv){
+function printInvoiceBill_old(inv){
   const w = window.open('', '_blank');
   if(!w){ uiAlert('Please allow popups to print/save the bill as PDF'); return; }
   const bizName = DATA.settings.businessName || 'Mobile Shop';
@@ -4415,6 +4671,7 @@ function attachHandlers(){
       return;
     }
     const c={id:uid('cust'),name,phone,address:addr};
+    c.gstin=(document.getElementById('ncGstin')?.value||'').trim().toUpperCase(); c.stateCode=(document.getElementById('ncState')?.value||'').trim()||c.gstin.slice(0,2);
     DATA.customers.push(c);
     saleCustomerId=c.id;
     saleInterstate=false;
@@ -4584,13 +4841,15 @@ function attachHandlers(){
       }
     });
     DATA.invoiceCounter = (DATA.invoiceCounter||0) + 1;
-    let invNo = await getNextCounterAtomic('invoiceCounter');
-    if(invNo===null){
-      invNo = DATA.invoiceCounter; // offline fallback — see getNextCounterAtomic() comment above
-    } else {
-      DATA.invoiceCounter = Math.max(DATA.invoiceCounter, invNo);
-    }
-    DATA.invoices.push({id:invId, no:invNo, date, customerId:cust.id, items:saleCart, subtotal, discount, total:netTotal, payments:salePayments, due, interstate:saleInterstate});
+    const firm = firmOf({firmId:DATA.settings.activeFirmId});
+  const interstate = (cust.stateCode && firm.stateCode) ? cust.stateCode!==firm.stateCode : saleInterstate;
+  const cKey = firm.id==='main' ? 'invoiceCounter' : 'inv_'+firm.id;
+  let invNo = await getNextCounterAtomic(cKey);
+    const local = (DATA.settings.firmCounters=DATA.settings.firmCounters||{});
+  if(firm.id==='main'){ if(invNo===null) invNo=DATA.invoiceCounter; else DATA.invoiceCounter=Math.max(DATA.invoiceCounter,invNo); }
+  else { DATA.invoiceCounter--; if(invNo===null) invNo=(local[firm.id]||0)+1; local[firm.id]=invNo; invNo+=Math.max(1,Number(firm.startNo)||1)-1; }
+  const invStr = firm.prefix ? firm.prefix+String(invNo).padStart(4,'0') : '';
+    DATA.invoices.push({id:invId, no:invNo, date, customerId:cust.id, items:saleCart, subtotal, discount, total:netTotal, payments:salePayments, due, interstate, firmId:firm.id, invNo:invStr});
 
     // Finance payments -> create an EMI plan with a per-month installment schedule
     salePayments.forEach(p=>{
@@ -4622,7 +4881,7 @@ function attachHandlers(){
       uiAlert('⚠️ ZAROORI: Ye sale is browser mein SAVE nahi ho paayi (storage full/blocked ho sakta hai). Turant ⚙ Settings mein jaakar Backup lein aur is sale ka record kahin aur (kaagaz/note) likh lein, warna ye data kho sakta hai.');
     }
 
-    lastInvoiceData = {cust, items:[...saleCart], subtotal, discount, total:netTotal, payments:[...salePayments], due, date, no:invNo, interstate:saleInterstate};
+    lastInvoiceData = {cust, items:[...saleCart], subtotal, discount, total:netTotal, payments:[...salePayments], due, date, no:invNo, interstate, firmId:firm.id, invNo:invStr};
     lastInvoiceText = buildResendInvoiceText(lastInvoiceData, cust);
     saleCart = [];
     salePayments = [];
