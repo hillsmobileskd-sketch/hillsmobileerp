@@ -406,6 +406,7 @@ function resetCloudSyncState(){
   _cloudSnapshotMap = {};
   SYNCED_COLLECTIONS.forEach(name=>{ _cloudSnapshotMap[name] = new Map(); _cloudSyncBusy[name] = false; });
   _settingsSyncedJSON = null;
+  _settingsReady = false;
   detachAllCloudListeners();
 }
 function detachAllCloudListeners(){
@@ -536,7 +537,6 @@ function attachCloudSync(){
     // data into the cloud the very first time this feature runs for that store.
   });
   attachSettingsListener();
-  syncSettingsToCloud();
 }
 
 // ---- Settings + counters sync ----
@@ -544,12 +544,14 @@ function attachCloudSync(){
 // collections above — they're a single small object, so they get their own doc
 // (stores/{storeId}/meta/settings) instead of one-doc-per-record.
 let _settingsSyncedJSON = null; // last known cloud state, so we only write when it actually changed
+let _settingsReady = false;     // cloud ka jawab aane tak settings upload nahi hongi
 
 function settingsBundle(){
   return { settings: DATA.settings||{}, countersByFirm: DATA.countersByFirm||{}, purchaseCounter: DATA.purchaseCounter||0, invoiceCounter: DATA.invoiceCounter||0 };
 }
 async function syncSettingsToCloud(){
   if(!currentStoreId) return;
+  if(!_settingsReady) return;
   try{
     const bundle = settingsBundle();
     const json = JSON.stringify(bundle);
@@ -567,6 +569,10 @@ function attachSettingsListener(){
   if(!currentStoreId) return;
   const ref = fbDb.collection('stores').doc(currentStoreId).collection('meta').doc('settings');
   const unsub = ref.onSnapshot(snap=>{
+    if(!snap.metadata.fromCache && !_settingsReady){
+      _settingsReady = true;
+      if(!snap.exists){ syncSettingsToCloud(); return; }
+    }
     if(!snap.exists) return;
     const remote = snap.data();
     const json = JSON.stringify(remote);
