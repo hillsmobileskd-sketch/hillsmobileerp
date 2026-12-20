@@ -30,6 +30,9 @@
     --shadow-lg:0 18px 48px rgba(120,100,40,.20);
   }
   *{box-sizing:border-box;}
+  #syncBadge{position:fixed;left:10px;bottom:10px;z-index:9000;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;cursor:pointer;box-shadow:var(--shadow-md);border:1px solid var(--line);background:#fff;display:none;}
+  #syncBadge.ok{color:#1b7a3d;} #syncBadge.busy{color:#a15c00;} #syncBadge.warn{color:#7A6F55;} #syncBadge.bad{color:#fff;background:#C23A3A;border-color:#C23A3A;}
+  @media print{#syncBadge{display:none !important;}}
   @keyframes fadeInUp{from{opacity:0;transform:translateY(10px);}to{opacity:1;transform:translateY(0);}}
   @keyframes popIn{from{opacity:0;transform:scale(.96);}to{opacity:1;transform:scale(1);}}
   @keyframes auroraDrift{0%{transform:translate(-6%,-4%) scale(1);}50%{transform:translate(5%,6%) scale(1.12);}100%{transform:translate(-6%,-4%) scale(1);}}
@@ -206,6 +209,7 @@
     <button class="navbtn" data-view="purchase">Purchase</button>
     <button class="navbtn" data-view="emi">💳 EMI / Financer</button>
     <button class="navbtn" data-view="customers">Customers</button>
+    <button class="navbtn" data-view="warranty">🛡 IMEI Warranty / Service</button>
     <button class="navbtn" data-view="search">🔎 Search (Name/Phone/IMEI)</button>
     <button class="navbtn" data-view="expenses">💵 Expenses</button>
     <button class="navbtn" data-view="gst">🧾 GST Summary</button>
@@ -217,6 +221,20 @@
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script>
+// Firebase guard: gstatic fail ho to jsdelivr se load; phir bhi na mile to crash ke bajay saaf message.
+if(typeof firebase==='undefined'){
+  ['app','auth','firestore'].forEach(function(n){ document.write('<script src="https://cdn.jsdelivr.net/npm/firebase@10.12.2/firebase-'+n+'-compat.js"><\/script>'); });
+}
+</script>
+<script>
+if(typeof firebase==='undefined'){
+  var d=document.createElement('div'); d.id='fbBootMsg';
+  d.style.cssText='position:fixed;inset:0;z-index:99999;background:#161B2E;color:#fff;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center;font:15px/1.5 Arial,sans-serif';
+  d.innerHTML='<div style="max-width:440px"><div style="font-size:42px">☁️</div><h2 style="color:#F1D373;margin:8px 0">Cloud (Firebase) load nahi ho paya</h2><p>Internet, ad-blocker ya preview-sandbox check karein. Aapka data safe hai, kuch delete nahi hua.</p><button onclick="location.reload()" style="padding:10px 22px;border:0;border-radius:8px;background:#D4AF37;font-weight:700;cursor:pointer">Dobara try karein</button></div>';
+  document.addEventListener('DOMContentLoaded',function(){ document.body.appendChild(d); });
+}
+</script>
 <script>
 let DATA = {customers:[], mobiles:[], accessories:[], invoices:[], suppliers:[], purchases:[], payments:[], customerPayments:[], returns:[], emiPlans:[], emiCollections:[], auditLog:[], expenses:[], settings:{}, purchaseCounter:0, invoiceCounter:0};
 // ---------- FIREBASE ----------
@@ -262,15 +280,129 @@ const SYNCED_COLLECTIONS = ['customers','mobiles','accessories','invoices','supp
 // separate stock entries that happen to share an IMEI (e.g. a phone resold after being
 // taken back) don't collide into a single cloud record.
 function recordKey(name, rec){
-  if(name==='mobiles') return String(rec.imei||'noimei')+'__'+String(rec.purchaseId||rec.fromInvoiceId||'norefer');
+  if(name==='mobiles') return rec.id || (String(rec.imei||'noimei')+'__'+String(rec.purchaseId||rec.fromInvoiceId||'norefer'));
   return rec.id;
 }
 let _cloudSnapshotMap = {};      // e.g. _cloudSnapshotMap.customers = Map(id -> JSON string) of last known cloud state
 let _cloudUnsubscribes = [];     // active onSnapshot() unsubscribe functions, so we can detach on logout/store-switch
 let _cloudSyncBusy = {};         // per-collection lock so a fast second save can't overlap an in-flight sync run
+let _remoteRenderPending = false, _remoteRenderTimer = null;
+let _cloudSyncDirty = {};        // true agar sync chalte waqt dusra save aaya — sync khatam hote hi dobara chalega
+const _syncFailed = new Map();   // collection -> error message (sync fail hone par badge me dikhta hai)
 let _applyingRemoteChange = false; // true while merging an incoming cloud change into DATA, so we don't loop it back up
 
+function ensureSyncBadge(){
+  let b = document.getElementById('syncBadge');
+  if(!b){ b = document.createElement('div'); b.id = 'syncBadge'; b.onclick = ()=>retryCloudSync(); document.body.appendChild(b); }
+  return b;
+}
+function updateSyncBadge(){
+  if(!currentStoreId){ const x = document.getElementById('syncBadge'); if(x) x.style.display='none'; return; }
+  const b = ensureSyncBadge(); b.style.display = 'block';
+  let cls = 'ok', txt = '✅ Cloud synced', tip = 'Sab data cloud me save hai';
+  if(!navigator.onLine){ cls='warn'; txt='📴 Offline — is device me save hai'; tip='Internet aate hi apne aap cloud me chala jayega'; }
+  else if(_syncFailed.size){ cls='bad'; txt='⚠ Cloud sync fail — tap karein'; tip = Array.from(_syncFailed.entries()).map(([k,v])=>k+': '+v).join('\n'); }
+  else if(_remoteRenderPending){ cls='busy'; txt='🔄 Naya data aaya — typing khatam hote hi dikhega'; tip='Aapka adhoora form safe hai'; }
+  else if(Object.values(_cloudSyncBusy).some(Boolean)){ cls='busy'; txt='⏳ Sync ho raha hai…'; tip='Thodi der ruken'; }
+  b.className = cls; b.textContent = txt; b.title = tip;
+}
+function retryCloudSync(){
+  if(!currentStoreId) return;
+  SYNCED_COLLECTIONS.forEach(name=>{ syncCollectionToCloud(name); });
+  syncSettingsToCloud();
+}
+window.addEventListener('online', ()=>{ updateSyncBadge(); retryCloudSync(); });
+window.addEventListener('offline', updateSyncBadge);
+
+// Dusre device ka change aane par screen tabhi refresh hoti hai jab aap kuch type nahi kar rahe.
+function formIsBusy(){
+  if(document.querySelector('.ui-modal-overlay.show')) return true;
+  const c = document.getElementById('content'); if(!c) return false;
+  const ae = document.activeElement;
+  if(ae && c.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
+  const els = c.querySelectorAll('input,textarea,select');
+  for(const el of els){
+    const t = (el.type||'').toLowerCase();
+    if(t==='hidden'||t==='button'||t==='submit'||t==='file') continue;
+    if(t==='checkbox'||t==='radio'){ if(el.checked!==el.defaultChecked) return true; continue; }
+    if(el.tagName==='SELECT'){ const def = Array.from(el.options).findIndex(o=>o.defaultSelected); if(el.selectedIndex !== (def<0?0:def)) return true; continue; }
+    if(el.value!==el.defaultValue) return true;
+  }
+  return false;
+}
+function scheduleRemoteRender(){
+  if(!formIsBusy()){ _remoteRenderPending=false; clearTimeout(_remoteRenderTimer); render(); updateSyncBadge(); return; }
+  _remoteRenderPending = true; updateSyncBadge();
+  clearTimeout(_remoteRenderTimer);
+  _remoteRenderTimer = setTimeout(()=>{ if(_remoteRenderPending) scheduleRemoteRender(); }, 1500);
+}
+function legacyMobileKey(rec){ return String(rec.imei||'noimei')+'__'+String(rec.purchaseId||rec.fromInvoiceId||'norefer'); }
+// Har mobile record ko unique id: purani records ko pakki (deterministic) id, taaki do device alag-alag migrate karein to bhi same id bane.
+function migrateMobileIds(D){
+  const used = new Set((D.mobiles||[]).filter(m=>m&&m.id).map(m=>m.id));
+  (D.mobiles||[]).forEach(m=>{
+    if(!m || m.id) return;
+    const base = 'mob_'+legacyMobileKey(m).replace(/[^A-Za-z0-9_-]/g,'_');
+    let id = base, i = 1;
+    while(used.has(id)){ i++; id = base+'_'+i; }
+    used.add(id); m.id = id;
+  });
+}
+// DATA.countersByFirm[firmId] = {invoice, purchase}. Purane invoiceCounter/purchaseCounter/firmCounters se migrate.
+function migrateCounters(D){
+  D.countersByFirm = D.countersByFirm || {};
+  const m = D.countersByFirm.main = D.countersByFirm.main || {invoice:0, purchase:0};
+  m.invoice = Math.max(m.invoice||0, D.invoiceCounter||0);
+  m.purchase = Math.max(m.purchase||0, D.purchaseCounter||0);
+  const fc = (D.settings && D.settings.firmCounters) || {};
+  Object.keys(fc).forEach(id=>{
+    const c = D.countersByFirm[id] = D.countersByFirm[id] || {invoice:0, purchase:0};
+    c.invoice = Math.max(c.invoice||0, Number(fc[id])||0);
+  });
+}
+
+const SETTINGS_MAX_BYTES = 900000;   // Firestore doc limit 1 MiB; logo/firms/signature isi doc me hain
+function settingsBytes(){ try{ return new Blob([JSON.stringify(settingsBundle())]).size; }catch(e){ return 0; } }
+function trySetSetting(key, val){
+  const had = Object.prototype.hasOwnProperty.call(DATA.settings, key), prev = DATA.settings[key];
+  DATA.settings[key] = val;
+  if(settingsBytes() > SETTINGS_MAX_BYTES){
+    if(had) DATA.settings[key] = prev; else delete DATA.settings[key];
+    uiAlert('⚠ Settings ka size cloud limit (~1MB) ke paas hai ('+Math.round(settingsBytes()/1024)+' KB). Ye image save nahi hui — chhoti image (100–300 KB) lagayein.');
+    return false;
+  }
+  return true;
+}
+
+async function wipeStoreCloud(){
+  // firestore rules: business collections + counters + auditLog = owner delete OK (list allowed);
+  // 'meta' collection LIST is NOT allowed by rules, isliye meta/settings aur meta/counters ko seedha doc-ref se delete karte hain.
+  if(currentUserRole!=='owner') throw new Error('Sirf Owner reset kar sakta hai.');
+  const base = fbDb.collection('stores').doc(currentStoreId);
+  const failed = [];
+  const wipeCol = async (name)=>{
+    try{
+      while(true){
+        const snap = await base.collection(name).limit(400).get({source:'server'});
+        if(snap.empty) break;
+        const batch = fbDb.batch();
+        snap.docs.forEach(d=>batch.delete(d.ref));
+        await batch.commit();
+      }
+    }catch(e){ console.error('wipe failed for '+name, e); failed.push(name+': '+((e&&e.code)||(e&&e.message)||e)); }
+  };
+  for(const name of SYNCED_COLLECTIONS.filter(n=>n!=='auditLog')) await wipeCol(name);
+  await wipeCol('counters');
+  for(const d of ['settings','counters']){
+    try{ await base.collection('meta').doc(d).delete(); }
+    catch(e){ console.error('wipe failed for meta/'+d, e); failed.push('meta/'+d+': '+((e&&e.code)||(e&&e.message)||e)); }
+  }
+  await wipeCol('auditLog');   // owner-only delete (rules) — sabse last, taaki baaki fail ho to trail bachi rahe
+  if(failed.length) throw new Error('Kuch hissa delete nahi hua → '+failed.join(' | '));
+}
+
 function resetCloudSyncState(){
+  _cloudSyncDirty = {}; _syncFailed.clear();
   _cloudSnapshotMap = {};
   SYNCED_COLLECTIONS.forEach(name=>{ _cloudSnapshotMap[name] = new Map(); _cloudSyncBusy[name] = false; });
   _settingsSyncedJSON = null;
@@ -286,8 +418,9 @@ function detachAllCloudListeners(){
 // it does no network writes at all.
 async function syncCollectionToCloud(name){
   if(!currentStoreId) return;
-  if(_cloudSyncBusy[name]) return; // a previous run for this same collection is still in flight
+  if(_cloudSyncBusy[name]){ _cloudSyncDirty[name] = true; return; } // chal rahe sync ke baad dobara chalega (change skip nahi hoga)
   _cloudSyncBusy[name] = true;
+  updateSyncBadge();
   try{
     const liveArr = DATA[name] || [];
     const prevMap = _cloudSnapshotMap[name] || new Map();
@@ -318,7 +451,7 @@ async function syncCollectionToCloud(name){
     // Anything that was in the cloud/local snapshot before, but is gone from the live
     // array now, was deleted locally — remove it from the cloud too.
     for(const oldId of prevMap.keys()){
-      if(!liveIds.has(oldId)){
+      if(!liveIds.has(oldId) && name!=='auditLog'){
         pending.push({type:'delete', ref:colRef.doc(oldId)});
         if(pending.length>=400) await flush();
       }
@@ -328,12 +461,16 @@ async function syncCollectionToCloud(name){
     const newMap = new Map();
     liveArr.forEach(rec=>{ if(rec){ const key=recordKey(name,rec); if(key) newMap.set(key, JSON.stringify(rec)); } });
     _cloudSnapshotMap[name] = newMap;
+    _syncFailed.delete(name);
   }catch(e){
     console.error('Cloud sync (push) failed for '+name+':', e);
+    _syncFailed.set(name, (e && e.message) ? e.message : String(e));
     // Deliberately not shown to the user as an alert — local save already succeeded via
     // localStorage, so their work is not lost. It will retry on the next save.
   } finally {
     _cloudSyncBusy[name] = false;
+    updateSyncBadge();
+    if(_cloudSyncDirty[name]){ _cloudSyncDirty[name] = false; syncCollectionToCloud(name); }
   }
 }
 
@@ -359,6 +496,13 @@ function attachCloudListener(name){
           map.delete(key);
         } else {
           // 'added' or 'modified'
+          if(name==='mobiles' && !rec.id){
+            // Purana (id-less) cloud doc: local match ho to wahi use hoga; naya id-wala doc push se ban jayega aur ye purana delete ho jayega.
+            const li = arr.findIndex(x=>legacyMobileKey(x)===key);
+            if(li===-1){ rec.id = 'mob_'+key.replace(/[^A-Za-z0-9_-]/g,'_'); arr.push(rec); changed = true; }
+            map.set(key, json);
+            return;
+          }
           if(map.get(key) !== json){
             const idx = arr.findIndex(x=>recordKey(name,x)===key);
             if(idx>-1) arr[idx] = rec; else arr.push(rec);
@@ -369,8 +513,9 @@ function attachCloudListener(name){
       });
       _cloudSnapshotMap[name] = map;
       if(changed){
+        if(name==='auditLog' && DATA.auditLog) DATA.auditLog.sort((a,b)=>String(b.ts).localeCompare(String(a.ts)));
         try{ localStorage.setItem(currentStorageKey(), JSON.stringify(DATA)); }catch(e){}
-        render();
+        scheduleRemoteRender();
       }
     } finally {
       _applyingRemoteChange = false;
@@ -379,11 +524,12 @@ function attachCloudListener(name){
     if(!pushed && !snap.metadata.fromCache){ pushed = true; syncCollectionToCloud(name); }
   
   }, err=>{
-    console.error('Cloud sync (listen) failed for '+name+':', err);
+    console.error('Cloud sync (listen) failed for '+name+':', err); _syncFailed.set(name, 'listen: '+(err&&err.message?err.message:err)); updateSyncBadge();
   });
   _cloudUnsubscribes.push(unsub);
 }
 function attachCloudSync(){
+  updateSyncBadge();
   SYNCED_COLLECTIONS.forEach(name=>{
     attachCloudListener(name);
     // Also push once right away — this is what uploads a store's existing local-only
@@ -400,7 +546,7 @@ function attachCloudSync(){
 let _settingsSyncedJSON = null; // last known cloud state, so we only write when it actually changed
 
 function settingsBundle(){
-  return { settings: DATA.settings||{}, purchaseCounter: DATA.purchaseCounter||0, invoiceCounter: DATA.invoiceCounter||0 };
+  return { settings: DATA.settings||{}, countersByFirm: DATA.countersByFirm||{}, purchaseCounter: DATA.purchaseCounter||0, invoiceCounter: DATA.invoiceCounter||0 };
 }
 async function syncSettingsToCloud(){
   if(!currentStoreId) return;
@@ -408,10 +554,13 @@ async function syncSettingsToCloud(){
     const bundle = settingsBundle();
     const json = JSON.stringify(bundle);
     if(json === _settingsSyncedJSON) return; // nothing changed, skip the write
+    if(json.length > 1000000){ _syncFailed.set('settings','Settings 1MB se bade hain — logo/signature/firm images chhoti karein'); updateSyncBadge(); return; }
     await fbDb.collection('stores').doc(currentStoreId).collection('meta').doc('settings').set(bundle);
     _settingsSyncedJSON = json;
+    _syncFailed.delete('settings'); updateSyncBadge();
   }catch(e){
     console.error('Cloud sync (settings push) failed:', e);
+    _syncFailed.set('settings', (e && e.message) ? e.message : String(e)); updateSyncBadge();
   }
 }
 function attachSettingsListener(){
@@ -430,9 +579,16 @@ function attachSettingsListener(){
       // forward, never backward.
       DATA.purchaseCounter = Math.max(DATA.purchaseCounter||0, remote.purchaseCounter||0);
       DATA.invoiceCounter = Math.max(DATA.invoiceCounter||0, remote.invoiceCounter||0);
+      const rc = remote.countersByFirm || {};
+      DATA.countersByFirm = DATA.countersByFirm || {};
+      Object.keys(rc).forEach(id=>{
+        const l = DATA.countersByFirm[id] = DATA.countersByFirm[id] || {invoice:0, purchase:0};
+        l.invoice = Math.max(l.invoice||0, (rc[id]&&rc[id].invoice)||0);
+        l.purchase = Math.max(l.purchase||0, (rc[id]&&rc[id].purchase)||0);
+      });
       _settingsSyncedJSON = json;
       try{ localStorage.setItem(currentStorageKey(), JSON.stringify(DATA)); }catch(e){}
-      render();
+      scheduleRemoteRender();
     } finally {
       _applyingRemoteChange = false;
     }
@@ -455,12 +611,22 @@ function attachSettingsListener(){
 async function getNextCounterAtomic(field){
   if(!currentStoreId) return null;
   try{
-    const ref = fbDb.collection('stores').doc(currentStoreId).collection('meta').doc('counters');
+    const base = fbDb.collection('stores').doc(currentStoreId);
+    const ref = base.collection('counters').doc(field);              // field = inv_<firmId> | pur_<firmId>
+    const legacyRef = base.collection('meta').doc('counters');        // purana doc: sirf ek baar migration ke liye padha jata hai
     const next = await fbDb.runTransaction(async (tx)=>{
       const doc = await tx.get(ref);
-      const current = (doc.exists && doc.data()[field]) || 0;
+      let current = 0;
+      if(doc.exists){ current = Number(doc.data().n)||0; }
+      else {
+        const old = await tx.get(legacyRef);
+        const d = old.exists ? old.data() : {};
+        current = Number(d[field])||0;
+        if(!current && field==='inv_main') current = Number(d.invoiceCounter)||0;
+        if(!current && field==='pur_main') current = Number(d.purchaseCounter)||0;
+      }
       const n = current + 1;
-      tx.set(ref, {[field]: n}, {merge:true});
+      tx.set(ref, {n});
       return n;
     });
     return next;
@@ -1217,7 +1383,7 @@ function applyPurchaseEdit(purchaseId, newCart, date, supplierInvoiceNo){
 
   editableItems.forEach(it=>{
     if(it.kind==='mobile-imei'){
-      DATA.mobiles.push({imei:it.imei, brand:it.brand, model:it.model, purchasePrice:it.purchasePrice, salePrice:it.salePrice, purchaseDate:date, status:'instock', supplierId:p.supplierId, purchaseId:p.id, hsnCode:it.hsnCode||'', gstRate:it.gstRate});
+      DATA.mobiles.push({id:uid('mob'), imei:it.imei, brand:it.brand, model:it.model, purchasePrice:it.purchasePrice, salePrice:it.salePrice, purchaseDate:date, status:'instock', supplierId:p.supplierId, purchaseId:p.id, hsnCode:it.hsnCode||'', gstRate:it.gstRate});
     } else {
       const cat = it.kind==='mobile-noimei' ? 'Mobile (No IMEI)' : (it.category||'');
       const existing = DATA.accessories.find(a=>a.name.toLowerCase()===it.name.toLowerCase() && (a.category||'')===cat);
@@ -1395,6 +1561,8 @@ async function loadData(){
     sortedInv.forEach((iv,i)=>{ if(!iv.no) iv.no=i+1; });
     DATA.invoiceCounter = sortedInv.length;
   }
+  migrateMobileIds(DATA);
+  migrateCounters(DATA);
   render();
   // Fresh sync state for this store, then start cloud push+listen for synced collections
   // (pilot: customers only). Placed after render() so the screen shows local data
@@ -1485,6 +1653,8 @@ function restoreBackup(file){
         sortedInv.forEach((iv,i)=>{ if(!iv.no) iv.no=i+1; });
         DATA.invoiceCounter = sortedInv.length;
       }
+      migrateMobileIds(DATA);
+      migrateCounters(DATA);
       await saveData();
       render();
       uiAlert('Backup restored successfully.');
@@ -1690,8 +1860,14 @@ function attachAuthHandlers(){
         ownerSetupBtn.disabled=false; return;
       }
       const cred = await fbAuth.createUserWithEmailAndPassword(email, pass);
+      try{
+        // Pehle ownerExists lock (sirf ek hi account jeet sakta hai), phir owner role doc.
+        await metaRef.set({ownerUid: cred.user.uid, createdAt: today()});
+      }catch(lockErr){
+        try{ await cred.user.delete(); }catch(_){}
+        throw new Error('Owner account pehle se ban chuka hai ya permission nahi mili.');
+      }
       await fbDb.collection('users').doc(cred.user.uid).set({role:'owner', name, email, createdAt: today()});
-      await metaRef.set({ownerUid: cred.user.uid, createdAt: today()});
       currentUser = cred.user;
       await afterLoginRouting();
     }catch(e){
@@ -1775,6 +1951,7 @@ async function initApp(){
 }
 
 async function setView(v){
+  if(v==='warranty'){ openWarrantyModal(); return; }
   if(v==='settings' && !settingsUnlocked){
     const pin = await uiPrompt('Settings kholne ke liye PIN enter karein:');
     if(pin===null) return; // cancelled, stay on current view
@@ -1798,7 +1975,7 @@ function closeMobileNav(){
 }
 
 function render(){
-  document.querySelectorAll('.navbtn').forEach(b=>b.classList.toggle('active', b.dataset.view===currentView));
+  syncNavActive();
   const storeFooter = document.getElementById('navStoreFooter');
   if(storeFooter){
     const s = STORES.find(x=>x.id===currentStoreId);
@@ -1860,12 +2037,12 @@ function renderSettings(){
         <input type="file" id="restoreFileInput" accept=".json" style="display:none">
       </div>
     </div>
-    <div class="card">
+    ${currentUserRole==='owner' ? `    <div class="card">
       <b>🧪 Reset All Data (Testing)</b>
-      <div class="sub">Ye sab entries (customers, mobiles, accessories, invoices, purchases, EMI, returns) hamesha ke liye delete kar dega, taaki app ko naye sire se test kiya ja sake. Ye action wapas nahi ho sakta — pehle backup le lein.</div>
+      <div class="sub">Ye sab entries (customers, mobiles, accessories, invoices, purchases, EMI, returns) aur cloud ka data, invoice/purchase numbering samet, hamesha ke liye delete kar dega. Sirf Owner kar sakta hai; Edit PIN aur "RESET" likhna zaroori hai. Delete se pehle backup file apne aap download hoti hai. Real GST bills ho to mat karein (GST records 6 saal rakhne hote hain).</div>
       <div style="margin-top:10px">
         <button class="btn danger sm" id="resetAllDataBtn">🗑 Reset All Data</button>
-      </div>
+      </div>` : ''}
     </div>
     <div class="card">
       <b>🔒 Edit Protection PIN</b>
@@ -2612,7 +2789,7 @@ function renderPurchaseRegister(){
 function renderNewPurchase(){
   const sup = DATA.suppliers.find(s=>s.id===purchaseSupplierId);
   const cartTotal = purchaseCart.reduce((s,i)=>s+i.purchasePrice*i.qty,0);
-  const nextNo = 'PUR-'+String((DATA.purchaseCounter||0)+1).padStart(4,'0');
+  const nextNo = 'PUR-'+String((((DATA.countersByFirm||{})[(DATA.settings.activeFirmId||'main')]||{}).purchase||0)+1).padStart(4,'0');
   return `
     ${suggestDatalistsHTML()}
     <div class="notice">New purchase number (auto): <b>${nextNo}</b></div>
@@ -2947,6 +3124,150 @@ function renderPurchaseEditForm(){
 // ---------- CUSTOMERS ----------
 let customerListFilter = '';
 let editingCustomerId = null;
+// ---------- IMEI WARRANTY / SERVICE LOG ----------
+// Side-menu highlight: warranty modal khula ho to wahi button active, band hote hi current view par wapas.
+function syncNavActive(){
+  const key = document.getElementById('warrOverlay') ? 'warranty' : currentView;
+  document.querySelectorAll('.navbtn').forEach(b=>b.classList.toggle('active', b.dataset.view===key));
+}
+function closeWarrantyModal(){ const o = document.getElementById('warrOverlay'); if(o) o.remove(); document.removeEventListener('keydown', _warrEsc); syncNavActive(); }
+function _warrEsc(e){ if(e.key==='Escape') closeWarrantyModal(); }
+function warrantyInfo(m){
+  const months = Number(m.warrantyMonths!=null ? m.warrantyMonths : (DATA.settings.defaultWarrantyMonths!=null ? DATA.settings.defaultWarrantyMonths : 12)) || 0;
+  let inv = null;
+  if(m.status!=='instock'){
+    const sorted = [...DATA.invoices].sort((a,b)=>String(b.date).localeCompare(String(a.date)));
+    inv = sorted.find(i=>(i.items||[]).some(it=>it.type==='mobile' && it.ref===m.imei)) || null;
+  }
+  const cust = inv ? DATA.customers.find(c=>c.id===inv.customerId) : null;
+  let end = null, left = null;
+  if(inv && months>0){ end = addMonths(inv.date, months); left = Math.ceil((new Date(end) - new Date(today()))/86400000); }
+  return {months, inv, cust, end, left};
+}
+function openWarrantyModal(prefill){
+  closeWarrantyModal();
+  const ov = document.createElement('div'); ov.id = 'warrOverlay'; ov.className = 'ui-modal-overlay show';
+  ov.innerHTML = `<div class="ui-modal-box" style="max-width:680px;max-height:90vh;overflow:auto">
+    <div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:17px">🛡 IMEI Warranty / Service Log</b><button class="btn outline sm" id="wClose" type="button">✕ Band</button></div>
+    <div class="field" style="margin-top:10px"><label>IMEI (poora ya aakhri 4-6 digit) ya Customer mobile</label><input id="wSearch" placeholder="IMEI / phone" inputmode="numeric" autocomplete="off"></div>
+    <div id="wBody"></div></div>`;
+  document.body.appendChild(ov);
+  syncNavActive();
+  document.addEventListener('keydown', _warrEsc);
+  ov.querySelector('#wClose').onclick = closeWarrantyModal;
+  ov.addEventListener('click', e=>{ if(e.target===ov) closeWarrantyModal(); });
+  const inp = ov.querySelector('#wSearch'), body = ov.querySelector('#wBody');
+  const showOne = imei=>{
+    const m = DATA.mobiles.find(x=>x.imei===imei); if(!m){ body.innerHTML=''; return; }
+    const w = warrantyInfo(m), logs = [...(m.serviceLog||[])].sort((a,b)=>String(b.date).localeCompare(String(a.date)));
+    const badge = !w.inv ? '<span class="tag">Stock me hai (bika nahi)</span>' : (w.months<=0 ? '<span class="tag">Warranty nahi di</span>' : (w.left>=0 ? `<span class="tag" style="background:#E6F7EE;color:#1b7a3d">Warranty chalu — ${w.left} din baaki (${esc(w.end)} tak)</span>` : `<span class="tag" style="background:#FDEAEA;color:#b3261e">Warranty khatam (${esc(w.end)})</span>`));
+    body.innerHTML = `<div class="card" style="margin-top:10px">
+      <b>${esc(m.brand)} ${esc(m.model||'')}</b> — IMEI ${esc(m.imei)} ${badge}
+      <div class="sub" style="margin:6px 0">Purchase date: <b>${esc(m.purchaseDate||'—')}</b> · Sale date: <b>${esc(w.inv?w.inv.date:'—')}</b>${w.inv?` · Bill: <b>${esc(invNoLabel(w.inv))}</b>`:''}${w.cust?` · Customer: <b>${esc(w.cust.name)}</b> (${esc(w.cust.phone)})`:''}</div>
+      <div class="row"><div class="field" style="max-width:200px"><label>Warranty (months)</label><input id="wMonths" type="number" min="0" max="60" value="${w.months}"></div>
+      <div class="field" style="max-width:160px"><label>&nbsp;</label><button class="btn sm" id="wSaveMonths" type="button">Save warranty</button></div></div></div>
+      <div class="card"><b>🔧 Service / Repair notes</b>
+        <div class="row" style="margin-top:8px"><div class="field" style="max-width:150px"><label>Date</label><input id="wDate" type="date" value="${today()}"></div>
+        <div class="field"><label>Kya kaam hua / complaint</label><input id="wNote" placeholder="e.g. Screen replace, battery issue"></div>
+        <div class="field" style="max-width:120px"><label>Kharcha ₹</label><input id="wCost" type="number" min="0" value=""></div></div>
+        <button class="btn sm" id="wAdd" type="button">+ Service entry add karein</button>
+        <div style="margin-top:10px">${logs.length ? `<table><tr><th>Date</th><th>Note</th><th>₹</th><th></th></tr>${logs.map(l=>`<tr><td>${esc(l.date)}</td><td>${esc(l.note)}</td><td>${l.cost?fmt(l.cost):'—'}</td><td><button class="btn outline sm" data-wdel="${esc(l.id)}" type="button">🗑</button></td></tr>`).join('')}</table>` : '<div class="sub">Abhi koi service entry nahi.</div>'}</div></div>`;
+    body.querySelector('#wSaveMonths').onclick = async ()=>{ m.warrantyMonths = Math.max(0, Number(body.querySelector('#wMonths').value)||0); await saveData(); showOne(imei); };
+    body.querySelector('#wAdd').onclick = async ()=>{
+      const note = body.querySelector('#wNote').value.trim(); if(!note){ uiAlert('Service note likhein.'); return; }
+      (m.serviceLog = m.serviceLog || []).push({id:uid('svc'), date:body.querySelector('#wDate').value||today(), note, cost:Number(body.querySelector('#wCost').value)||0});
+      logAudit('edit','mobile',m.imei,'Service entry: '+note,null,null);
+      await saveData(); showOne(imei);
+    };
+    body.querySelectorAll('[data-wdel]').forEach(b=>b.onclick = async ()=>{
+      if(!(await uiConfirm('Ye service entry delete karein?'))) return;
+      m.serviceLog = (m.serviceLog||[]).filter(x=>x.id!==b.dataset.wdel); await saveData(); showOne(imei);
+    });
+  };
+  const search = ()=>{
+    const q = (inp.value||'').replace(/\D/g,''); if(q.length<3){ body.innerHTML = '<div class="sub" style="margin-top:10px">Kam se kam 3 digit likhein.</div>'; return; }
+    const byImei = DATA.mobiles.filter(m=>String(m.imei||'').includes(q));
+    const custIds = DATA.customers.filter(c=>String(c.phone||'').replace(/\D/g,'').includes(q)).map(c=>c.id);
+    const byCust = custIds.length ? DATA.mobiles.filter(m=>DATA.invoices.some(i=>custIds.includes(i.customerId) && (i.items||[]).some(it=>it.type==='mobile' && it.ref===m.imei))) : [];
+    const list = [...new Map([...byImei, ...byCust].map(m=>[m.imei+'|'+(m.id||''), m])).values()].slice(0,15);
+    if(!list.length){ body.innerHTML = '<div class="empty" style="margin-top:10px">Koi mobile nahi mila.</div>'; return; }
+    if(list.length===1){ showOne(list[0].imei); return; }
+    body.innerHTML = `<div class="card" style="margin-top:10px">${list.map(m=>`<div style="padding:6px 0;border-bottom:1px solid var(--line)"><button class="btn outline sm" data-wpick="${esc(m.imei)}" type="button">${esc(m.imei)}</button> ${esc(m.brand)} ${esc(m.model||'')}</div>`).join('')}</div>`;
+    body.querySelectorAll('[data-wpick]').forEach(b=>b.onclick=()=>showOne(b.dataset.wpick));
+  };
+  inp.oninput = search;
+  if(prefill){ inp.value = prefill; search(); }
+  setTimeout(()=>inp.focus(), 50);
+}
+
+// ---------- CUSTOMER MARKETING (CSV + WhatsApp message copy; koi bulk API nahi) ----------
+let mkt = {brand:'', model:'', month:'', minDue:'', msg:''};
+function marketingList(){
+  const b = mkt.brand.trim().toLowerCase(), mo = mkt.model.trim().toLowerCase(), mn = mkt.month, due = Number(mkt.minDue)||0;
+  const hasItemFilter = !!(b || mo || mn);
+  const rows = [];
+  DATA.customers.forEach(c=>{
+    const bal = customerBalance(c);
+    if(due>0 && bal < due) return;
+    const hits = [];
+    DATA.invoices.filter(i=>i.customerId===c.id).forEach(inv=>{
+      if(mn && String(inv.date||'').slice(0,7)!==mn) return;
+      (inv.items||[]).forEach(it=>{
+        const nm = String(it.name||'').toLowerCase();
+        if(b && !nm.includes(b)) return;
+        if(mo && !nm.includes(mo)) return;
+        hits.push({date:inv.date, name:it.name});
+      });
+    });
+    if(hasItemFilter && !hits.length) return;
+    const last = hits.length ? hits.map(h=>h.date).sort().pop() : '';
+    rows.push({c, bal, last, items:[...new Set(hits.map(h=>h.name))].slice(0,3).join(', ')});
+  });
+  return rows;
+}
+function mktMessageFor(r){
+  const shop = DATA.settings.businessName || 'iHILLS';
+  const tpl = mkt.msg || ('Namaste {name} ji, '+shop+' se. Aapke liye khaas offer / update hai. Details ke liye humse sampark karein.');
+  return tpl.replace(/\{name\}/g, r.c.name||'').replace(/\{due\}/g, Math.round(r.bal>0?r.bal:0));
+}
+function mktPhone(c){ const d = String(c.phone||'').replace(/\D/g,''); return d.slice(-10); }
+function renderMarketingCard(){
+  const brands = [...new Set(DATA.mobiles.map(m=>m.brand).filter(Boolean))].sort();
+  return `<div class="card"><b>📣 Customer Marketing</b>
+    <div class="sub">Brand / model / kharidari ka mahina / baaki balance se customers chhaanten, phir CSV export ya WhatsApp message copy karein.</div>
+    <div class="row" style="margin-top:8px">
+      <div class="field"><label>Brand</label><input id="mktBrand" list="mktBrands" value="${esc(mkt.brand)}" placeholder="Apple, Samsung…"><datalist id="mktBrands">${brands.map(b=>`<option value="${esc(b)}">`).join('')}</datalist></div>
+      <div class="field"><label>Model (naam me)</label><input id="mktModel" value="${esc(mkt.model)}" placeholder="iPhone 15"></div>
+      <div class="field"><label>Kharidari ka mahina</label><input id="mktMonth" type="month" value="${esc(mkt.month)}"></div>
+      <div class="field"><label>Baaki balance ≥ ₹</label><input id="mktDue" type="number" min="0" value="${esc(mkt.minDue)}"></div>
+    </div>
+    <div class="field"><label>WhatsApp message ({name} aur {due} use kar sakte hain)</label><textarea id="mktMsg" rows="3" style="width:100%">${esc(mkt.msg)}</textarea></div>
+    <div style="margin:8px 0"><button class="btn sm" id="mktCsv" type="button">⬇ CSV export</button> <button class="btn outline sm" id="mktCopyMsg" type="button">📋 Message copy</button> <button class="btn outline sm" id="mktCopyNums" type="button">📋 Numbers copy</button></div>
+    <div id="mktResult"></div></div>`;
+}
+function mktCopy(text, okMsg){
+  const done = ()=>uiAlert(okMsg);
+  if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(text).then(done, ()=>mktCopyFallback(text, done)); } else mktCopyFallback(text, done);
+}
+function mktCopyFallback(text, done){ const t = document.createElement('textarea'); t.value = text; document.body.appendChild(t); t.select(); try{ document.execCommand('copy'); }catch(e){} t.remove(); done(); }
+function mktUpdate(){
+  const box = document.getElementById('mktResult'); if(!box) return;
+  const rows = marketingList();
+  box.innerHTML = `<div class="sub"><b>${rows.length}</b> customer match hue.</div>` + (rows.length ? `<div style="max-height:260px;overflow:auto"><table><tr><th>Name</th><th>Phone</th><th>Last kharidari</th><th>Items</th><th>Baaki</th><th></th></tr>`+
+    rows.slice(0,50).map(r=>`<tr><td>${esc(r.c.name)}</td><td>${esc(r.c.phone)}</td><td>${esc(r.last||'—')}</td><td>${esc(r.items||'—')}</td><td>${r.bal>0?fmt(r.bal):'—'}</td><td><a class="btn outline sm" target="_blank" rel="noopener" href="https://wa.me/91${mktPhone(r.c)}?text=${encodeURIComponent(mktMessageFor(r))}">💬</a></td></tr>`).join('')+`</table></div>${rows.length>50?'<div class="sub">Pehle 50 dikh rahe hain — CSV me sab aayenge.</div>':''}` : '');
+}
+function wireMarketing(){
+  const g = id=>document.getElementById(id); if(!g('mktBrand')) return;
+  [['mktBrand','brand'],['mktModel','model'],['mktMonth','month'],['mktDue','minDue'],['mktMsg','msg']].forEach(([id,k])=>{ g(id).oninput = ()=>{ mkt[k] = g(id).value; mktUpdate(); }; });
+  g('mktCsv').onclick = ()=>{
+    const rows = marketingList(); if(!rows.length){ uiAlert('Koi customer match nahi hua.'); return; }
+    downloadCSV('customers-marketing-'+today()+'.csv', [['Name','Phone','Address','Last purchase','Items','Balance due'], ...rows.map(r=>[r.c.name, r.c.phone, r.c.address||'', r.last, r.items, Math.round(r.bal>0?r.bal:0)])]);
+  };
+  g('mktCopyMsg').onclick = ()=>{ const r = marketingList()[0] || {c:{name:'Customer'}, bal:0}; mktCopy(mktMessageFor(r), 'Message copy ho gaya. WhatsApp me paste karein.'); };
+  g('mktCopyNums').onclick = ()=>{ const nums = marketingList().map(r=>mktPhone(r.c)).filter(x=>x.length===10); if(!nums.length){ uiAlert('Koi valid number nahi.'); return; } mktCopy(nums.join(', '), nums.length+' number copy ho gaye (WhatsApp Broadcast list me add karein).'); };
+  mktUpdate();
+}
+
 function renderCustomers(){
   const q = customerListFilter.trim().toLowerCase();
   // Highest amount a customer owes us first, so "who owes us the most" is visible at a glance
@@ -2955,6 +3276,7 @@ function renderCustomers(){
   return `
     <h1>Customers</h1>
     <div class="notice">🔑 Mobile number is the primary identity for every customer — it's unique, unlike names (several customers can share the same name).</div>
+    ${renderMarketingCard()}
     <div class="card">
       <b>Add new customer</b>
       <div class="row" style="margin-top:10px">
@@ -3243,6 +3565,8 @@ function renderGlobalSearchResults(q, from, to){
 // ---------- REPORTS (View on-screen, or Export as Excel/CSV or PDF) ----------
 // ---------- GST SUMMARY (Input vs Output) ----------
 let gstMonth = null;
+let gstFirmFilter = 'all';   // 'all' = sab firms, 'active' = sirf abhi chuni hui (Active) firm
+function gstFirmOk(rec){ return gstFirmFilter==='all' || ((rec && rec.firmId) || 'main') === (DATA.settings.activeFirmId || 'main'); }
 // Price GST-inclusive maana gaya hai. Returns {taxable, igst, cgst, sgst, tax}
 function gstSplit(amount, rate, interstate){
   const taxable = amount/(1+rate/100), tax = amount-taxable;
@@ -3259,7 +3583,7 @@ function gstData(month){
   const ratio = inv => { const g=(inv.items||[]).reduce((s,i)=>s+i.price*i.qty,0); return g>0 ? Math.max(0,g-(Number(inv.discount)||0))/g : 1; };
   const rateOf = it => it && it.gstRate!=null ? Number(it.gstRate) : defRate;
   const interOf = inv => inv.interstate!=null ? !!inv.interstate : !!DATA.settings.gstInterstate;
-  DATA.invoices.filter(i=>inMonth(i.date)).forEach(inv=>{
+  DATA.invoices.filter(i=>inMonth(i.date) && gstFirmOk(i)).forEach(inv=>{
     if(skip(inv)){ other += Number(inv.total)||0; return; }
     const t = zero();
     (inv.items||[]).forEach(it=>gstAdd(t, gstSplit(it.price*it.qty*ratio(inv), rateOf(it), interOf(inv)), 1));
@@ -3267,18 +3591,54 @@ function gstData(month){
     sales.push({rec:inv, party:DATA.customers.find(c=>c.id===inv.customerId), t});
   });
   (DATA.returns||[]).filter(r=>inMonth(r.date)).forEach(r=>{
-    const inv = DATA.invoices.find(i=>i.id===r.invoiceId); if(!inv || skip(inv)) return;
+    const inv = DATA.invoices.find(i=>i.id===r.invoiceId); if(!inv || skip(inv) || !gstFirmOk(inv)) return;
     const it = (inv.items||[]).find(i=>i.ref===r.ref);
     const t = gstSplit(Number(r.refundAmount)||0, rateOf(it), interOf(inv));
     gstAdd(out, t, -1); returns.push({rec:r, t});
   });
-  DATA.purchases.filter(p=>inMonth(p.date)).forEach(p=>{
+  DATA.purchases.filter(p=>inMonth(p.date) && gstFirmOk(p)).forEach(p=>{
     const t = zero(); const sup = DATA.suppliers.find(x=>x.id===p.supplierId);
     (p.items||[]).forEach(it=>gstAdd(t, gstSplit(it.purchasePrice*it.qty, Number(it.gstRate)||0, !!p.interstate), 1));
     if(!p.noItc) gstAdd(inp, t, 1);
     buys.push({rec:p, party:sup, t});
   });
   return {out, inp, sales, buys, returns, other};
+}
+function gstHsnSummary(month){
+  const sale = {}, buy = {};
+  const anyGst = allFirms().some(f=>f.gst), skip = inv => anyGst && inv.firmId && !firmOf(inv).gst;
+  const defRate = Number(DATA.settings.gstRate)||18, inMonth = d => String(d||'').slice(0,7)===month;
+  const add = (m,k,x,sign,q)=>{ const r = m[k] = m[k] || {taxable:0,tax:0,igst:0,cgst:0,sgst:0,qty:0}; gstAdd(r,x,sign); r.qty += sign*(q||0); };
+  const interOf = inv => inv.interstate!=null ? !!inv.interstate : !!DATA.settings.gstInterstate;
+  DATA.invoices.filter(i=>inMonth(i.date) && !skip(i) && gstFirmOk(i)).forEach(inv=>{
+    const g = (inv.items||[]).reduce((a,i)=>a+i.price*i.qty,0), ratio = g>0 ? Math.max(0,g-(Number(inv.discount)||0))/g : 1;
+    (inv.items||[]).forEach(it=>{ const rate = it.gstRate!=null ? Number(it.gstRate) : defRate; add(sale,(it.hsnCode||'—')+'|'+rate, gstSplit(it.price*it.qty*ratio,rate,interOf(inv)), 1, Number(it.qty)||0); });
+  });
+  (DATA.returns||[]).filter(r=>inMonth(r.date)).forEach(r=>{
+    const inv = DATA.invoices.find(i=>i.id===r.invoiceId); if(!inv || skip(inv) || !gstFirmOk(inv)) return;
+    const it = (inv.items||[]).find(i=>i.ref===r.ref); if(!it) return;
+    const rate = it.gstRate!=null ? Number(it.gstRate) : defRate;
+    add(sale,(it.hsnCode||'—')+'|'+rate, gstSplit(Number(r.refundAmount)||0,rate,interOf(inv)), -1, Number(r.qty)||1);
+  });
+  DATA.purchases.filter(p=>inMonth(p.date) && !p.noItc && gstFirmOk(p)).forEach(p=>{
+    (p.items||[]).forEach(it=>{ const rate = Number(it.gstRate)||0; add(buy,(it.hsnCode||'—')+'|'+rate, gstSplit(it.purchasePrice*it.qty,rate,!!p.interstate), 1, Number(it.qty)||0); });
+  });
+  return {sale, buy};
+}
+function hsnSummaryCards(month){
+  const h = gstHsnSummary(month), r2 = v=>fmt(v);
+  const tbl = (title,m)=>{
+    const rows = Object.entries(m).sort((a,b)=>a[0].localeCompare(b[0]));
+    if(!rows.length) return '';
+    return `<div class="card"><b>${title}</b><div style="overflow-x:auto"><table><tr><th>HSN</th><th>GST %</th><th>Qty</th><th>Taxable</th><th>CGST</th><th>SGST</th><th>IGST</th><th>Kul GST</th></tr>`+
+      rows.map(([k,v])=>{ const [hs,rt] = k.split('|'); return `<tr><td>${esc(hs)}</td><td>${rt}%</td><td>${v.qty}</td><td>${r2(v.taxable)}</td><td>${r2(v.cgst)}</td><td>${r2(v.sgst)}</td><td>${r2(v.igst)}</td><td><b>${r2(v.tax)}</b></td></tr>`; }).join('')+`</table></div></div>`;
+  };
+  return tbl('HSN / Slab summary — Sale (returns ghata kar)', h.sale) + tbl('HSN / Slab summary — Purchase (ITC wale)', h.buy);
+}
+function hsnCsvRows(month){
+  const h = gstHsnSummary(month), r = n=>Math.round(n*100)/100, out = [[], ['HSN SUMMARY','Type','HSN','GST%','Qty','Taxable','CGST','SGST','IGST','GST']];
+  [['Sale',h.sale],['Purchase (ITC)',h.buy]].forEach(([t,m])=>Object.entries(m).forEach(([k,v])=>{ const [hs,rt]=k.split('|'); out.push(['',t,hs,rt,v.qty,r(v.taxable),r(v.cgst),r(v.sgst),r(v.igst),r(v.tax)]); }));
+  return out;
 }
 function renderGst(){
   if(!gstMonth) gstMonth = today().slice(0,7);
@@ -3291,6 +3651,7 @@ function renderGst(){
   <div class="sub">Sale par Output GST, purchase par Input GST. Rate GST-inclusive maane gaye hain.</div>
   ${d.other?`<div class="notice">Non-GST firm ki sale: <b>${fmt(d.other)}</b> (neeche ke hisaab mein shamil nahi). Agar woh firm aapke hi PAN par hai, to is par bhi GST banta hai. CA se confirm karein.</div>`:''}
   <input type="month" id="gstMonthInput" value="${gstMonth}" style="max-width:200px">
+  <select id="gstFirmFilter" style="max-width:260px"><option value="all" ${gstFirmFilter==='all'?'selected':''}>All Firms</option><option value="active" ${gstFirmFilter==='active'?'selected':''}>Active Firm: ${esc(firmOf({firmId:DATA.settings.activeFirmId}).name)}</option></select>
   <button class="btn sm" id="gstCsvBtn">CA ke liye Excel (CSV)</button>
   <div class="grid4" style="margin-top:12px">
     ${box('Output GST (Sale)', d.out.tax, '#a15c00')}${box('Input GST (Purchase)', d.inp.tax, '#1b7a3d')}
@@ -3298,12 +3659,15 @@ function renderGst(){
   </div>
   <div class="card">${scroll(`<tr><th></th><th>Taxable</th><th>CGST</th><th>SGST</th><th>IGST</th><th>Kul GST</th></tr>${line('Output (returns ghata kar)',d.out)}${line('Input (ITC)',d.inp)}`)}
     <div class="sub" style="margin:8px 0 0">Yeh andaaza hai, return file karne se pehle GSTR-2B se milayein aur CA se check karwayein. Pichhle mahine ka bacha ITC isme shamil nahi.</div></div>
+  ${hsnSummaryCards(gstMonth)}
   <div class="card"><b>Purchase register</b><div class="sub" style="margin:4px 0">"ITC" se tick hataayein agar supplier ne pakka GST bill nahi diya.</div>
   ${d.buys.length?scroll(`<tr><th>Date</th><th>Supplier</th><th>Bill</th><th>GSTIN</th><th>GST</th><th>ITC</th><th>IGST</th></tr>`+d.buys.map(b=>`<tr><td>${esc(b.rec.date)}</td><td>${esc(b.party?b.party.name:'—')}</td><td>${esc(b.rec.supplierInvoiceNo||'—')}</td><td>${gstinCell(b.party,'s')}</td><td>${fmt(b.t.tax)}</td><td><input type="checkbox" data-itc="${esc(b.rec.id)}" ${b.rec.noItc?'':'checked'}></td><td><input type="checkbox" data-pinter="${esc(b.rec.id)}" ${b.rec.interstate?'checked':''}></td></tr>`).join('')):'<div class="empty">Is mahine koi purchase nahi.</div>'}</div>
   <div class="card"><b>Sale register</b>
   ${d.sales.length?scroll(`<tr><th>Date</th><th>Bill</th><th>Customer</th><th>GSTIN (B2B)</th><th>Taxable</th><th>GST</th></tr>`+d.sales.map(x=>`<tr><td>${esc(x.rec.date)}</td><td>${esc(invNoLabel(x.rec))}</td><td>${esc(x.party?x.party.name:'—')}</td><td>${gstinCell(x.party,'c')}</td><td>${fmt(x.t.taxable)}</td><td>${fmt(x.t.tax)}</td></tr>`).join('')):'<div class="empty">Is mahine koi sale nahi.</div>'}</div>`;
 }
 function wireGst(){
+  const ff = document.getElementById('gstFirmFilter');
+  if(ff) ff.onchange = ()=>{ gstFirmFilter = ff.value; render(); };
   const m = document.getElementById('gstMonthInput');
   if(m) m.onchange = ()=>{ gstMonth = m.value || null; render(); };
   document.querySelectorAll('[data-itc]').forEach(el=>el.onchange=async ()=>{
@@ -3321,10 +3685,10 @@ function wireGst(){
   if(csv) csv.onclick = ()=>{
     const d = gstData(gstMonth), r = n=>Math.round(n*100)/100;
     const row = (type,date,no,p,t,sign,itc)=>[type,date,no,p?p.name:'',p&&p.gstin||'',r(sign*t.taxable),r(sign*t.cgst),r(sign*t.sgst),r(sign*t.igst),r(sign*t.tax),itc];
-    downloadCSV('gst-'+gstMonth+'.csv', [['Type','Date','Bill No','Party','GSTIN','Taxable','CGST','SGST','IGST','GST','ITC'],
+    downloadCSV('gst-'+gstMonth+(gstFirmFilter==='all'?'-all-firms':'-'+(DATA.settings.activeFirmId||'main'))+'.csv', [['Type','Date','Bill No','Party','GSTIN','Taxable','CGST','SGST','IGST','GST','ITC'],
       ...d.sales.map(x=>row('Sale',x.rec.date,invNoLabel(x.rec),x.party,x.t,1,'')),
       ...d.returns.map(x=>row('Sale Return',x.rec.date,'',null,x.t,-1,'')),
-      ...d.buys.map(x=>row('Purchase',x.rec.date,x.rec.supplierInvoiceNo||'',x.party,x.t,1,x.rec.noItc?'No':'Yes'))]);
+      ...d.buys.map(x=>row('Purchase',x.rec.date,x.rec.supplierInvoiceNo||'',x.party,x.t,1,x.rec.noItc?'No':'Yes')), ...hsnCsvRows(gstMonth)]);
   };
 }
 
@@ -3346,7 +3710,7 @@ function withFirm(inv, fn){
   try{ return fn(); } finally{ Object.assign(S, old); }
 }
 const BILL_DESIGNS = {classic:'Tally/Busy Classic', modern:'Royal Showroom (colour)', compact:'3-inch Receipt'};
-const BILL_FLAGS = {gst:'GST breakup (GST bill par zaroori)', hsn:'HSN code (GST bill par zaroori)', imei:'IMEI', disc:'Discount column', summary:'HSN/slab summary', words:'Amount in words', pay:'Payment details', upi:'UPI QR', terms:'Terms & warranty', sign:'Stamp & signature'};
+const BILL_FLAGS = {gst:'GST breakup (GST bill par zaroori)', hsn:'HSN code (GST bill par zaroori)', imei:'IMEI', disc:'Discount column', summary:'HSN/slab summary', words:'Amount in words', pay:'Payment details', payMode:'Payment Mode (bill header)', finance:'Finance details', exchange:'Exchange details', upi:'UPI QR', terms:'Terms & warranty', sign:'Stamp & signature'};
 // ---------- Showroom bill helpers: state names, brand strip, social footer ----------
 const GST_STATE_NAMES = {'01':'Jammu & Kashmir','02':'Himachal Pradesh','03':'Punjab','04':'Chandigarh','05':'Uttarakhand','06':'Haryana','07':'Delhi','08':'Rajasthan','09':'Uttar Pradesh','10':'Bihar','11':'Sikkim','12':'Arunachal Pradesh','13':'Nagaland','14':'Manipur','15':'Mizoram','16':'Tripura','17':'Meghalaya','18':'Assam','19':'West Bengal','20':'Jharkhand','21':'Odisha','22':'Chhattisgarh','23':'Madhya Pradesh','24':'Gujarat','25':'Daman & Diu','26':'Dadra & Nagar Haveli and Daman & Diu','27':'Maharashtra','28':'Andhra Pradesh','29':'Karnataka','30':'Goa','31':'Lakshadweep','32':'Kerala','33':'Tamil Nadu','34':'Puducherry','35':'Andaman & Nicobar Islands','36':'Telangana','37':'Andhra Pradesh','38':'Ladakh','97':'Other Territory','99':'Centre Jurisdiction'};
 // "09" -> "09 - Uttar Pradesh". Firm ke apne state ka naam (f.state) ho to wahi use hota hai.
@@ -3419,7 +3783,7 @@ function buildBill(inv, design){
     return {i:i+1, it, rate, total, val, t, unit:it.price/(1+rate/100), disc:(it.price*it.qty-total)/(1+rate/100),
       name:esc(it.name)+(it.type==='mobile'&&show('imei')?' '+imeiParenLabel(it.ref):'')};
   });
-  const pays = (inv.payments||[]).map(p=>esc(p.mode+' '+fmt(p.amount)+(p.financerName?' ('+p.financerName+')':'')+(p.exImei?' ('+[p.exBrand,p.exModel,'IMEI '+p.exImei].join(' ')+')':''))).join(', ');
+  const pays = (inv.payments||[]).map(p=>esc(p.mode+' '+fmt(p.amount)+(p.financerName&&show('finance')?' ('+p.financerName+')':'')+(p.exImei&&show('exchange')?' ('+[p.exBrand,p.exModel,'IMEI '+p.exImei].join(' ')+')':''))).join(', ');
   const title = f.gst ? 'TAX INVOICE' : 'INVOICE';
   const qr = show('upi')&&f.upi ? `<img width="90" height="90" src="${qrImgUrl(`upi://pay?pa=${encodeURIComponent(f.upi)}&pn=${encodeURIComponent(f.name)}&am=${inv.due>0?inv.due:inv.total}&cu=INR`,270)}"><div>Scan &amp; Pay</div>` : '';
   const head = `<b class="big">${esc(f.name)}</b><br>${esc(f.address||'')}<br>Ph: ${esc(f.phone||'')}${f.gst?`<br>GSTIN: ${esc(f.gstin||'')} | State: ${esc(f.stateCode||'')} ${esc(f.state||'')}`:''}`;
@@ -3437,7 +3801,7 @@ function buildBill(inv, design){
     const base = tax?taxable:gross*ratio, half = r2(gtax/2);
     const round = r2(inv.total - r2(base) - (tax?(inter?r2(gtax):2*half):0));
     const pays = inv.payments||[], qty = items.reduce((a,i)=>a+Number(i.qty||0),0);
-    const extra = pays.map(p=>p.mode==='Finance'?`Financer: ${esc(p.financerName||'')} (${esc(p.tenureMonths||'')} EMI)`:p.mode==='Exchange'?`Exchange: ${esc((p.exBrand||'')+' '+(p.exModel||''))}, IMEI ${esc(p.exImei||'')}`:'').filter(Boolean).join('<br>');
+    const extra = pays.map(p=>p.mode==='Finance'&&show('finance')?`Financer: ${esc(p.financerName||'')} (${esc(p.tenureMonths||'')} EMI)`:p.mode==='Exchange'&&show('exchange')?`Exchange: ${esc((p.exBrand||'')+' '+(p.exModel||''))}, IMEI ${esc(p.exImei||'')}`:'').filter(Boolean).join('<br>');
     const cols = ['Sr. No.','Description of Goods','HSN','Qty','Rate','Disc.', ...(tax?['Taxable','GST%',...(inter?['IGST']:['CGST','SGST'])]:[]),'Total'];
     const gr = lines.map(l=>[l.i,l.name,show('hsn')?esc(l.it.hsnCode||'—'):'',l.it.qty,n(tax?l.unit:l.it.price),show('disc')?n(tax?l.disc:l.it.price*l.it.qty-l.total):'',...(tax?[n(l.val),l.rate+'%',...(inter?[n(l.t)]:[n(l.t/2),n(l.t/2)])]:[]),n(l.total)]);
     const foot = ['','Total','',qty+' NOS','', '', ...(tax?[n(taxable),'',...(inter?[n(gtax)]:[n(half),n(half)])]:[]), n(inv.total)];
@@ -3448,7 +3812,7 @@ function buildBill(inv, design){
     const botbar = (socialBar||signHTML) ? `<div class="botbar"><div class="socwrap">${socialBar}</div>${signHTML}</div>` : '';
     return `<div class="sheet">
     <div class="brand"><div class="shopbox">${f.logo?`<img src="${f.logo}">`:''}<div><div class="shop">${esc(f.name)}</div><div>${esc(f.address||'')}</div><div>${f.phone?'Phone: '+esc(f.phone):''}${f.email?' | '+esc(f.email):''}</div>${f.gst?`<div><b>GSTIN: ${esc(f.gstin||'')}</b>${f.stateCode?' | State: '+esc(f.stateCode):''}</div>`:''}</div></div>
-      <div class="meta"><div class="title">${f.gst?'TAX INVOICE':'BILL OF SUPPLY'}</div><div class="small">ORIGINAL FOR RECIPIENT</div><div>No: <b>${esc(invNoLabel(inv))}</b></div><div>Date: ${esc(inv.date)}</div><div>Mode: ${esc(pays.map(p=>p.mode).join(' + ')||'Due')}</div></div></div>
+      <div class="meta"><div class="title">${f.gst?'TAX INVOICE':'BILL OF SUPPLY'}</div><div class="small">ORIGINAL FOR RECIPIENT</div><div>No: <b>${esc(invNoLabel(inv))}</b></div><div>Date: ${esc(inv.date)}</div>${show('payMode')?`<div>Mode: ${esc(pays.map(p=>p.mode).join(' + ')||'Due')}</div>`:''}</div></div>
     <div class="g cust"><div>${kv('Customer','<b>'+esc(c.name)+'</b>')}${kv('Mobile',esc(c.phone))}${kv('Address',esc(c.address||'—'))}</div><div>${kv('GSTIN',esc(c.gstin||'—'))}${kv('Place of Supply',esc(stateLabel(c.stateCode,f,inter)))}${show('pay')&&extra?`<div class="small">${extra}</div>`:''}</div></div>
     <table class="items">${cells(cols,'th')}${gr.map(a=>cells(a)).join('')}${cells(cols.map(()=>'')).replace('<tr>','<tr class="fill">')}${cells(foot).replace('<tr>','<tr class="tot">')}</table>
     ${show('summary')?sum:''}
@@ -4501,16 +4865,30 @@ function attachHandlers(){
 
   const resetAllDataBtn = document.getElementById('resetAllDataBtn');
   if(resetAllDataBtn) resetAllDataBtn.onclick=async ()=>{
+    if(currentUserRole!=='owner'){ uiAlert('Reset sirf Owner kar sakta hai.'); return; }
     if(!(await askEditPin('reset all data'))) return;
-    const typed = await uiPrompt('Ye SAB data hamesha ke liye delete kar dega (wapas nahi aayega). Confirm karne ke liye yahan "DELETE" likhein (bina quotes ke):');
-    if(typed===null || typed.trim().toUpperCase() !== 'DELETE'){ uiAlert('Reset cancel ho gaya — "DELETE" match nahi hua ya aapne cancel dabaya.'); return; }
+    if(!navigator.onLine){ uiAlert('Reset ke liye internet chahiye. Offline reset karne par cloud ka purana data wapas aa jayega.'); return; }
+    const typed = await uiPrompt('Is store ka SAB data (is device + cloud, invoice/purchase numbering samet) hamesha ke liye delete hoga. Delete se pehle ek backup file apne aap download hogi. Confirm karne ke liye \"RESET\" likhein (bina quotes ke):');
+    if(typed===null || typed.trim().toUpperCase() !== 'RESET'){ uiAlert('Reset cancel ho gaya — \"RESET\" match nahi hua ya aapne cancel dabaya.'); return; }
+    try{ downloadBackup(); }catch(e){ console.error(e); uiAlert('Backup download nahi ho paya, isliye Reset roka gaya. Pehle backup lein, phir dobara try karein.'); return; }
     const keepPin = DATA.settings && DATA.settings.editPin;
     const keepPinHash = DATA.settings && DATA.settings.editPinHash;
-    try{ localStorage.removeItem(currentStorageKey()); }catch(e){}
-    DATA = {customers:[], mobiles:[], accessories:[], invoices:[], suppliers:[], purchases:[], payments:[], customerPayments:[], returns:[], emiPlans:[], emiCollections:[], auditLog:[], expenses:[], settings:{editPin: keepPinHash ? undefined : (keepPin||'1234'), editPinHash: keepPinHash, gstEnabled:false, gstin:'', shopAddress:'', gstRate:18, gstInterstate:false}, purchaseCounter:0, invoiceCounter:0};
-    await saveData();
-    uiAlert('✅ Sab data reset ho gaya. App ab bilkul fresh state me hai.');
-    render();
+    resetAllDataBtn.disabled = true; resetAllDataBtn.textContent = '⏳ Delete ho raha hai…';
+    try{
+      detachAllCloudListeners();
+      await wipeStoreCloud();
+      try{ localStorage.removeItem(currentStorageKey()); }catch(e){}
+      const fresh = {customers:[], mobiles:[], accessories:[], invoices:[], suppliers:[], purchases:[], payments:[], customerPayments:[], returns:[], emiPlans:[], emiCollections:[], auditLog:[], expenses:[], settings:{}, countersByFirm:{}, purchaseCounter:0, invoiceCounter:0};
+      if(keepPinHash) fresh.settings.editPinHash = keepPinHash; else fresh.settings.editPin = keepPin || '1234';
+      try{ localStorage.setItem(currentStorageKey(), JSON.stringify(fresh)); }catch(e){}
+      await loadData();
+      uiAlert('✅ Sab data (cloud + is device) delete ho gaya. Invoice/purchase numbering ab 1 se shuru hogi. Purana backup file Downloads me save hai.');
+    }catch(e){
+      console.error('Reset failed:', e);
+      uiAlert('❌ Cloud data delete nahi ho paya: '+((e&&e.message)?e.message:e)+'\n\nBackup file download ho chuki hai. Firestore rules me delete ki permission check karein. Jo data cloud se hata tha wo is device se wapas sync ho jayega.');
+      resetCloudSyncState(); attachCloudSync();
+      resetAllDataBtn.disabled = false; resetAllDataBtn.textContent = '🗑 Reset All Data';
+    }
   };
 
   const changePasswordBtn = document.getElementById('changePasswordBtn');
@@ -4617,7 +4995,7 @@ function attachHandlers(){
       r.onerror = reject;
       r.readAsDataURL(file);
     });
-    DATA.settings.logoDataUrl = dataUrl;
+    if(!trySetSetting('logoDataUrl', dataUrl)) return;
     await saveData(); render();
   };
   const removeLogoBtn = document.getElementById('removeLogoBtn');
@@ -4636,7 +5014,7 @@ function attachHandlers(){
       r.onerror = reject;
       r.readAsDataURL(file);
     });
-    DATA.settings.signatureDataUrl = dataUrl;
+    if(!trySetSetting('signatureDataUrl', dataUrl)) return;
     await saveData(); render();
   };
   const removeSignatureBtn = document.getElementById('removeSignatureBtn');
@@ -4916,14 +5294,19 @@ function attachHandlers(){
         if(a){ a.qty = Math.max(0, Number(a.qty) - it.qty); }
       }
     });
-    DATA.invoiceCounter = (DATA.invoiceCounter||0) + 1;
     const firm = firmOf({firmId:DATA.settings.activeFirmId});
   const interstate = (cust.stateCode && firm.stateCode) ? cust.stateCode!==firm.stateCode : saleInterstate;
-  const cKey = firm.id==='main' ? 'invoiceCounter' : 'inv_'+firm.id;
-  let invNo = await getNextCounterAtomic(cKey);
-    const local = (DATA.settings.firmCounters=DATA.settings.firmCounters||{});
-  if(firm.id==='main'){ if(invNo===null) invNo=DATA.invoiceCounter; else DATA.invoiceCounter=Math.max(DATA.invoiceCounter,invNo); }
-  else { DATA.invoiceCounter--; if(invNo===null) invNo=(local[firm.id]||0)+1; local[firm.id]=invNo; invNo+=Math.max(1,Number(firm.startNo)||1)-1; }
+  DATA.countersByFirm = DATA.countersByFirm || {};
+  const cf = DATA.countersByFirm[firm.id] = DATA.countersByFirm[firm.id] || {invoice:0, purchase:0};
+  let seq = await getNextCounterAtomic('inv_'+firm.id);
+  if(seq===null) seq = (cf.invoice||0)+1;   // offline fallback
+  // Offline bill ke baad online counter peeche reh sakta hai -> jab tak number use ho chuka ho, agla lein (rules: +1 hi allowed)
+  for(let g=0; g<200 && DATA.invoices.some(x=>(x.firmId||'main')===firm.id && ((x.no-(firm.id==='main'?0:Math.max(1,Number(firm.startNo)||1)-1))===seq)); g++){
+    const nx = await getNextCounterAtomic('inv_'+firm.id); seq = nx===null ? seq+1 : nx;
+  }
+  cf.invoice = Math.max(cf.invoice||0, seq);
+  if(firm.id==='main') DATA.invoiceCounter = cf.invoice;
+  let invNo = seq + (firm.id==='main' ? 0 : Math.max(1,Number(firm.startNo)||1)-1);
   const invStr = firm.prefix ? firm.prefix+String(invNo).padStart(4,'0') : '';
     DATA.invoices.push({id:invId, no:invNo, date, customerId:cust.id, items:saleCart, subtotal, discount, total:netTotal, payments:salePayments, due, interstate, firmId:firm.id, invNo:invStr});
 
@@ -4947,7 +5330,7 @@ function attachHandlers(){
         // IMEI is now mandatory for every exchanged phone (validated above before the
         // payment was even added), so it's always recorded with its real IMEI —
         // exactly the same way a freshly purchased mobile is recorded in stock.
-        DATA.mobiles.push({imei:p.exImei, brand:p.exBrand, model:p.exModel||'', purchasePrice:Number(p.amount)||0, salePrice:0, purchaseDate:date, status:'instock', source:'exchange', condition:p.exCondition||'', fromCustomerId:cust.id, fromInvoiceId:invId});
+        DATA.mobiles.push({id:uid('mob'), imei:p.exImei, brand:p.exBrand, model:p.exModel||'', purchasePrice:Number(p.amount)||0, salePrice:0, purchaseDate:date, status:'instock', source:'exchange', condition:p.exCondition||'', fromCustomerId:cust.id, fromInvoiceId:invId});
       }
     });
 
@@ -5172,7 +5555,7 @@ function attachHandlers(){
     const gstRate=Number(document.getElementById('mGst').value)||0;
     if(!imei||!brand||!purchasePrice){ uiAlert('IMEI, brand and purchase price are required'); return; }
     if(DATA.mobiles.some(m=>m.imei===imei)){ uiAlert('This IMEI already exists'); return; }
-    DATA.mobiles.push({imei,brand,model,purchasePrice,salePrice,purchaseDate,status:'instock',hsnCode,gstRate});
+    DATA.mobiles.push({id:uid('mob'), imei,brand,model,purchasePrice,salePrice,purchaseDate,status:'instock',hsnCode,gstRate});
     await saveData(); render();
   };
 
@@ -5337,18 +5720,21 @@ function attachHandlers(){
     const payAmount = Number(document.getElementById('pPayAmount').value)||0;
     const payMode = document.getElementById('pPayMode').value;
     const purchaseId = uid('pur');
-    DATA.purchaseCounter = (DATA.purchaseCounter||0) + 1;
-    let purchaseNo = await getNextCounterAtomic('purchaseCounter');
-    if(purchaseNo===null){
-      purchaseNo = DATA.purchaseCounter; // offline fallback — see getNextCounterAtomic() comment above
-    } else {
-      DATA.purchaseCounter = Math.max(DATA.purchaseCounter, purchaseNo);
+    const pFirmId = (DATA.settings.activeFirmId || 'main');
+    DATA.countersByFirm = DATA.countersByFirm || {};
+    const pcf = DATA.countersByFirm[pFirmId] = DATA.countersByFirm[pFirmId] || {invoice:0, purchase:0};
+    let purchaseNo = await getNextCounterAtomic('pur_'+pFirmId);
+    if(purchaseNo===null) purchaseNo = (pcf.purchase||0)+1;   // offline fallback
+    for(let g=0; g<200 && DATA.purchases.some(x=>(x.firmId||'main')===pFirmId && x.no===purchaseNo); g++){
+      const nx = await getNextCounterAtomic('pur_'+pFirmId); purchaseNo = nx===null ? purchaseNo+1 : nx;
     }
+    pcf.purchase = Math.max(pcf.purchase||0, purchaseNo);
+    if(pFirmId==='main') DATA.purchaseCounter = pcf.purchase;
     const totalAmount = purchaseCart.reduce((s,i)=>s+i.purchasePrice*i.qty,0);
 
     purchaseCart.forEach(it=>{
       if(it.kind==='mobile-imei'){
-        DATA.mobiles.push({imei:it.imei, brand:it.brand, model:it.model, purchasePrice:it.purchasePrice, salePrice:it.salePrice, purchaseDate:date, status:'instock', supplierId:purchaseSupplierId, purchaseId, hsnCode:it.hsnCode||'', gstRate:it.gstRate});
+        DATA.mobiles.push({id:uid('mob'), imei:it.imei, brand:it.brand, model:it.model, purchasePrice:it.purchasePrice, salePrice:it.salePrice, purchaseDate:date, status:'instock', supplierId:purchaseSupplierId, purchaseId, hsnCode:it.hsnCode||'', gstRate:it.gstRate});
       } else if(it.kind==='mobile-noimei'){
         const existing = DATA.accessories.find(a=>a.name.toLowerCase()===it.name.toLowerCase() && a.category==='Mobile (No IMEI)');
         if(existing){ existing.qty = Number(existing.qty)+it.qty; if(it.salePrice) existing.salePrice=it.salePrice; if(it.hsnCode) existing.hsnCode=it.hsnCode; if(it.gstRate!=null) existing.gstRate=it.gstRate; }
@@ -5360,7 +5746,7 @@ function attachHandlers(){
       }
     });
 
-    DATA.purchases.push({id:purchaseId, no:purchaseNo, supplierId:purchaseSupplierId, date, supplierInvoiceNo, items:purchaseCart, totalAmount});
+    DATA.purchases.push({id:purchaseId, no:purchaseNo, firmId:pFirmId, supplierId:purchaseSupplierId, date, supplierInvoiceNo, items:purchaseCart, totalAmount});
     if(payAmount>0){
       DATA.payments.push({id:uid('pay'), supplierId:purchaseSupplierId, purchaseId, date, amount:payAmount, mode:payMode, note:'Paid at time of purchase'});
     }
@@ -5632,6 +6018,7 @@ function attachHandlers(){
   if(globalSearchTo) globalSearchTo.onchange=(e)=>{ searchTo=e.target.value; };
   const globalSearchBtn = document.getElementById('globalSearchBtn');
   if(globalSearchBtn) globalSearchBtn.onclick=runGlobalSearch;
+  wireMarketing();
 }
 
 initApp();
