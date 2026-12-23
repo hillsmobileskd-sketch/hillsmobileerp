@@ -730,9 +730,10 @@ function numToWordsIndian(num){
   return parts.join(' ');
 }
 function uid(p){ return p+'_'+Date.now()+'_'+Math.floor(Math.random()*10000); }
-function today(){ return new Date().toISOString().slice(0,10); }
+function localYmd(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+function today(){ return localYmd(new Date()); }
 function inDateRange(d, fromDate, toDate){ return (!fromDate || (d||'') >= fromDate) && (!toDate || (d||'') <= toDate); }
-function addMonths(dateStr, n){ const d = new Date(dateStr+'T00:00:00'); d.setMonth(d.getMonth()+n); return d.toISOString().slice(0,10); }
+function addMonths(dateStr, n){ const d = new Date(dateStr+'T00:00:00'); d.setMonth(d.getMonth()+n); return localYmd(d); }
 function emiInstStatus(inst){ if(inst.status==='paid') return 'paid'; if(inst.status==='cancelled') return 'cancelled'; if(inst.status==='partial') return 'partial'; return inst.dueDate < today() ? 'overdue' : 'pending'; }
 function emiPlanOutstanding(plan){ return plan.installments.filter(i=>i.status!=='paid'&&i.status!=='cancelled').reduce((s,i)=>s+(i.status==='partial'?Number(i.remainingAfterPartial||0):Number(i.amount)),0); }
 function emiPlanOverdueAmount(plan){ return plan.installments.filter(i=>emiInstStatus(i)==='overdue').reduce((s,i)=>s+Number(i.amount),0); }
@@ -1116,7 +1117,38 @@ function supplierPaid(s){ return DATA.payments.filter(p=>p.supplierId===s.id).re
 function supplierBalance(s){ return supplierPurchased(s) - supplierPaid(s); }
 
 // ---- Profit calculation (accounts for returned items) ----
+// Bill ka discount har item par barabar anupat me
+function invoiceRatio(inv){
+  const gross = (inv.items||[]).reduce((s,i)=>s+Number(i.price||0)*Number(i.qty||1),0);
+  return gross>0 ? Math.max(0, gross-(Number(inv.discount)||0))/gross : 1;
+}
+function returnedQtyOf(it){ return it.type==='mobile' ? (it.returned?1:0) : Number(it.returnedQty||0); }
+function r2money(n){ return Math.round(n*100)/100; }
+// Bill ki sahi rakam: jo items bache hain, discount ke baad
+function invoiceCorrectTotal(inv){
+  if(!(inv.items||[]).some(it=>returnedQtyOf(it)>0)) return Number(inv.total)||0;
+  const left = inv.items.reduce((s,it)=>s+Number(it.price||0)*Math.max(0,Number(it.qty||1)-returnedQtyOf(it)),0);
+  return r2money(left*invoiceRatio(inv));
+}
+// Purane galat return wale bill (stored total sahi rakam se alag)
+function brokenReturnInvoices(){ return DATA.invoices.filter(i=>Math.abs((Number(i.total)||0)-invoiceCorrectTotal(i))>0.01); }
+function repairReturnInvoices(){
+  brokenReturnInvoices().forEach(inv=>{
+    const before = Number(inv.total)||0;
+    inv.total = invoiceCorrectTotal(inv);
+    recomputeInvoiceDue(inv);
+    logAudit('edit','invoice',inv.id, invNoLabel(inv)+': return correction '+fmt(before)+' → '+fmt(inv.total), null, null);
+  });
+  const ratios = {};
+  DATA.invoices.forEach(i=>ratios[i.id]=invoiceRatio(i));
+  (DATA.returns||[]).forEach(r=>{
+    const inv = DATA.invoices.find(i=>i.id===r.invoiceId); if(!inv) return;
+    const it = inv.items.find(i=>i.ref===r.ref); if(!it) return;
+    r.refundAmount = r2money(Number(r.qty||1)*Number(it.price||0)*ratios[inv.id]);
+  });
+}
 function invoiceProfit(inv){
+  const ratio = invoiceRatio(inv);
   return inv.items.reduce((sum,it)=>{
     const returnedQty = it.type==='mobile' ? (it.returned?1:0) : Number(it.returnedQty||0);
     const soldQty = Number(it.qty||1) - returnedQty;
@@ -1129,16 +1161,12 @@ function invoiceProfit(inv){
       const a = DATA.accessories.find(x=>x.id===it.ref);
       cost = a ? Number(a.purchasePrice||0) : 0;
     }
-    return sum + (Number(it.price||0) - cost) * soldQty;
+    return sum + (Number(it.price||0)*ratio - cost) * soldQty;
   }, 0);
 }
 function invoiceNetTotal(inv){
-  // total after subtracting refunded amounts for returned items
-  const returnedValue = inv.items.reduce((sum,it)=>{
-    const returnedQty = it.type==='mobile' ? (it.returned?1:0) : Number(it.returnedQty||0);
-    return sum + returnedQty*Number(it.price||0);
-  },0);
-  return Math.max(0, inv.total - returnedValue);
+  // inv.total return ke time hi ghat jata hai, isliye yahan dobara nahi ghatana
+  return Number(inv.total)||0;
 }
 // Actual cash received against this invoice so far (excludes Self-Finance amounts,
 // which aren't real cash until the EMI installments are collected — same rule used
@@ -1161,7 +1189,7 @@ function last6MonthsSales(){
   const result = [];
   for(let i=5;i>=0;i--){
     const d = new Date(now.getFullYear(), now.getMonth()-i, 1);
-    const key = d.toISOString().slice(0,7);
+    const key = localYmd(d).slice(0,7);
     const label = d.toLocaleDateString('en-IN',{month:'short'});
     const total = DATA.invoices.filter(inv=>(inv.date||'').slice(0,7)===key).reduce((s,inv)=>s+invoiceNetTotal(inv),0);
     result.push({key,label,total});
@@ -1206,8 +1234,8 @@ function processReturn(invoiceId, itemIndex, qty){
     if(a){ a.qty = Math.max(0, Number(a.qty||0) + qty); }
     it.returnedQty = already + qty;
   }
-  const refundAmount = qty * Number(it.price||0);
-  inv.total = invoiceNetTotal(inv);
+  const refundAmount = r2money(qty * Number(it.price||0) * invoiceRatio(inv));
+  inv.total = invoiceCorrectTotal(inv);
   recomputeInvoiceDue(inv); // BUGFIX: due used to stay frozen at its original sale-time
   // value even after a return shrank the invoice total, so paid-in-full bills could
   // keep showing a "balance due" on reprints/resends after items were returned.
@@ -1746,7 +1774,7 @@ function renderOwnerStorePickerHTML(){
       ${STORES.map(s=>`<button class="btn outline" data-selectstore="${s.id}" style="text-align:left">🏬 ${esc(s.name)}</button>`).join('') || '<div class="sub">Abhi koi store nahi hai.</div>'}
     </div>
     <div style="margin-top:16px;border-top:1px solid #eee;padding-top:12px">
-      <button class="btn sm" id="showNewStoreFormBtn">+ Nayi Store + Manager Banayein</button>
+      <button class="btn sm" id="showNewStoreFormBtn">+ Naya Store Banayein</button>
       <div id="newStoreFormBox" style="display:none;margin-top:12px"></div>
     </div>
     <div style="margin-top:16px;text-align:right">
@@ -1758,12 +1786,12 @@ function newStoreFormHTML(){
   return `
     <div style="display:grid;gap:8px;max-width:320px">
       <label class="sub">Store ka naam<input type="text" id="newStoreName" style="width:100%" placeholder="e.g. Hills Mobile 2"></label>
-      <div class="sub" style="margin-top:4px;font-weight:600">Is store ke Manager ka login:</div>
+      <div class="sub" style="margin-top:4px;font-weight:600">Manager ka login (zaroori nahi — khali chhod sakte hain):</div>
       <label class="sub">Manager ka naam<input type="text" id="newMgrName" style="width:100%"></label>
       <label class="sub">Manager Email<input type="email" id="newMgrEmail" style="width:100%" placeholder="manager@example.com"></label>
       <label class="sub">Manager Password<input type="password" id="newMgrPass" style="width:100%"></label>
       <div id="newStoreError" style="color:var(--red);display:none"></div>
-      <div><button class="btn sm" id="createStoreBtn">Store + Manager Banayein</button></div>
+      <div><button class="btn sm" id="createStoreBtn">Store Banayein</button></div>
     </div>
   `;
 }
@@ -1911,21 +1939,27 @@ function wireNewStoreForm(){
     const mgrPass=(document.getElementById('newMgrPass').value||'');
     const err=document.getElementById('newStoreError');
     err.style.display='none';
-    if(!name || !mgrName || !mgrEmail || !mgrPass){ err.textContent='Sab fields bharna zaroori hai.'; err.style.display='block'; submitting=false; btn.disabled=false; return; }
-    if(mgrPass.length < 6){ err.textContent='Manager password kam se kam 6 characters ka hona chahiye.'; err.style.display='block'; submitting=false; btn.disabled=false; return; }
+    const wantsManager = !!(mgrName || mgrEmail || mgrPass);
+    if(!name || (wantsManager && (!mgrName || !mgrEmail || !mgrPass))){ err.textContent='Store ka naam zaroori hai. Manager banana ho to uske teeno fields bharein.'; err.style.display='block'; submitting=false; btn.disabled=false; return; }
+    if(wantsManager && mgrPass.length < 6){ err.textContent='Manager password kam se kam 6 characters ka hona chahiye.'; err.style.display='block'; submitting=false; btn.disabled=false; return; }
     if(STORES.find(s=>(s.name||'').toLowerCase()===name.toLowerCase())){ err.textContent='Is naam ka store pehle se hai.'; err.style.display='block'; submitting=false; btn.disabled=false; return; }
     try{
-      // 1) Create the store record.
-      const storeRef = await fbDb.collection('stores').add({name, createdAt: today(), ownerUid: currentUser.uid});
-      // 2) Create the manager's login on the SEPARATE admin app instance, so the Owner's
-      //    own session (on the main app instance) is never signed out in the process.
-      const mgrCred = await fbAdminApp.auth().createUserWithEmailAndPassword(mgrEmail, mgrPass);
-      await fbDb.collection('users').doc(mgrCred.user.uid).set({role:'manager', storeId: storeRef.id, name: mgrName, email: mgrEmail, createdAt: today()});
-      await fbAdminApp.auth().signOut();
+      // Manager login pehle banta hai (alag admin app par, Owner logout nahi hota). Email
+      // pehle se use me ho to yahin ruk jayega aur khali/adhoora store nahi banega.
+      const mgrCred = wantsManager ? await fbAdminApp.auth().createUserWithEmailAndPassword(mgrEmail, mgrPass) : null;
+      let storeRef;
+      try{
+        storeRef = await fbDb.collection('stores').add({name, createdAt: today(), ownerUid: currentUser.uid});
+        if(mgrCred) await fbDb.collection('users').doc(mgrCred.user.uid).set({role:'manager', storeId: storeRef.id, name: mgrName, email: mgrEmail, createdAt: today()});
+      }catch(saveErr){
+        if(mgrCred){ try{ await mgrCred.user.delete(); }catch(_){} }
+        throw saveErr;
+      }
+      if(mgrCred) await fbAdminApp.auth().signOut();
       STORES.push({id: storeRef.id, name, createdAt: today()});
       const box=document.getElementById('newStoreFormBox'); if(box) box.style.display='none';
       renderAuthScreen();
-      uiAlert('Store "'+name+'" aur manager account ban gaya.\nManager login: '+mgrEmail);
+      uiAlert(wantsManager ? 'Store "'+name+'" aur manager account ban gaya.\nManager login: '+mgrEmail : 'Store "'+name+'" ban gaya. List me se chun kar kholein.');
     }catch(e){
       err.textContent = 'Nahi ban paya: ' + (e && e.message ? e.message : 'unknown error');
       err.style.display='block';
@@ -1985,9 +2019,19 @@ function render(){
   const storeFooter = document.getElementById('navStoreFooter');
   if(storeFooter){
     const s = STORES.find(x=>x.id===currentStoreId);
-    storeFooter.innerHTML = s ? `🏬 <b>${esc(s.name)}</b><br><button class="btn outline sm" id="switchStoreBtn" style="margin-top:6px;width:100%">🔁 Switch Store</button>` : '';
+    const isOwner = currentUserRole==='owner';
+    storeFooter.innerHTML = s ? `🏬 <b>${esc(s.name)}</b><br><button class="btn outline sm" id="switchStoreBtn" style="margin-top:6px;width:100%">${isOwner?'🔁 Store Badlein / Naya Store':'🚪 Logout'}</button>` : '';
     const switchBtn=document.getElementById('switchStoreBtn');
-    if(switchBtn) switchBtn.onclick=async ()=>{ if(await uiConfirm('Is store se logout karke store list par jaana hai?')) logoutStore(); };
+    if(switchBtn) switchBtn.onclick=async ()=>{
+      if(currentUserRole!=='owner'){
+        if(await uiConfirm('Logout karna hai?')){ await fbAuth.signOut(); logoutStore(); }
+        return;
+      }
+      const pending = !navigator.onLine || _syncFailed.size || Object.values(_cloudSyncBusy).some(Boolean);
+      if(pending){ uiAlert('Abhi is store ka data cloud me poora sync nahi hua hai. Internet check karke "Cloud synced" dikhne ke baad store badlein.'); return; }
+      // Reload: login bana rehta hai, store list khulti hai, aur pichhle store ka cart/form naye store me nahi jata
+      if(await uiConfirm('Store list par jaana hai?')) location.reload();
+    };
   }
   const c = document.getElementById('content');
   if(currentView==='dashboard') c.innerHTML = renderDashboard();
@@ -2002,6 +2046,15 @@ function render(){
   else if(currentView==='reports') c.innerHTML = renderReports();
   else if(currentView==='settings') c.innerHTML = renderSettings();
   attachHandlers();
+  if(currentView==='dashboard' && brokenReturnInvoices().length){
+    c.insertAdjacentHTML('afterbegin', `<div class="card" style="border:2px solid var(--red)"><b>⚠ ${brokenReturnInvoices().length} bill ki rakam return ke baad galat hai</b><div style="margin-top:8px"><button class="btn sm" id="repairReturnsBtn">Dekhein aur theek karein</button></div></div>`);
+    document.getElementById('repairReturnsBtn').onclick=async ()=>{
+      const list = brokenReturnInvoices();
+      const lines = list.slice(0,15).map(i=>invNoLabel(i)+': '+fmt(i.total)+' → '+fmt(invoiceCorrectTotal(i))).join('\n');
+      if(!(await uiConfirm(lines+(list.length>15?'\n… aur '+(list.length-15)+' bill':'')+'\n\nTheek karein? (Pehle Settings se Backup le lena behtar hai)'))) return;
+      repairReturnInvoices(); await saveData(); render();
+    };
+  }
   if(currentView==='gst') wireGst();
   wireBilling();
   if(currentView==='purchase' && purchaseView==='suppliers' && !editingPurchaseId && viewingSupplierId){
@@ -2028,10 +2081,10 @@ function renderSettings(){
     </div>
     <div class="card">
       <b>🏬 Store Management</b>
-      <div class="sub">Current store: <b>${esc(currentStoreObj?currentStoreObj.name:'—')}</b>. Rename kar sakte hain, ya (agar 2+ stores hain) is store ko poori tarah delete kar sakte hain — delete se saara data (customers, mobiles, invoices, purchases) bhi hamesha ke liye mit jayega.</div>
+      <div class="sub">Current store: <b>${esc(currentStoreObj?currentStoreObj.name:'—')}</b>. Store ka naam badal sakte hain. Neeche wala laal button sirf is device ki local copy hatata hai; cloud ka data aur store dono bane rehte hain.</div>
       <div style="margin-top:10px">
         <button class="btn outline sm" id="renameStoreBtn">✏ Store Naam Badlein</button>
-        <button class="btn danger sm" id="deleteStoreBtn" style="margin-left:10px">🗑 Is Store Ko Delete Karein</button>
+        <button class="btn danger sm" id="deleteStoreBtn" style="margin-left:10px">🗑 Is Device Se Store Data Hatayein</button>
       </div>
     </div>
     <div class="card">
@@ -4378,7 +4431,7 @@ function exportSingleRecord(kind, id, format){
     const sup = m.supplierId ? DATA.suppliers.find(s=>s.id===m.supplierId) : null;
     const cust = m.customerId ? DATA.customers.find(c=>c.id===m.customerId) : null;
     const headers = ['IMEI','Brand','Model','Purchase Price','Sale Price','HSN Code','GST %','Purchase Date','Supplier','Status','Sold To','Sold Date','Sold Price'];
-    const row = [m.noRealImei?'(no IMEI recorded)':m.imei, m.brand, m.model||'—', m.purchasePrice, m.salePrice, m.hsnCode||'—', m.gstRate!=null?m.gstRate:'—', m.purchaseDate, sup?sup.name:'—', m.status, cust?cust.name+' ('+cust.phone+')':'—', m.saleDate||'—', m.soldPrice||'—'];
+    const row = [m.noRealImei?'(no IMEI recorded)':m.imei, m.brand, m.model||'—', m.purchasePrice, m.salePrice, m.hsnCode||'—', m.gstRate!=null?m.gstRate:'—', m.purchaseDate, sup?sup.name:'—', m.status, cust?cust.name+' ('+cust.phone+')':'—', m.soldDate||'—', m.soldPrice||'—'];
     const title = 'Mobile Record — '+m.brand+' '+(m.model||'')+' '+(m.noRealImei?'(no IMEI recorded)':'(IMEI: '+m.imei+')');
     if(format==='csv') downloadCSV('mobile-'+m.imei+'-'+today()+'.csv', [headers, row]);
     else printReport(title, tableHTML(headers, [row]));
@@ -4971,7 +5024,7 @@ function attachHandlers(){
     const pin = await uiPrompt('Confirm karne ke liye Edit PIN enter karein:');
     if(pin===null) return;
     if(!(await verifyEditPin(pin))){ uiAlert('Galat PIN. Store delete nahi hua.'); return; }
-    const typedName = await uiPrompt('Yeh action PERMANENT hai — is device par is store ka SAARA DATA (customers, mobiles, invoices, purchases, sab kuch) hamesha ke liye mit jayega.\n\nConfirm karne ke liye store ka poora naam type karein: "'+store.name+'"');
+    const typedName = await uiPrompt('Sirf is device ki local copy hategi. Cloud ka data aur store list me store BANA RAHEGA, aur dobara kholne par data wapas aa jayega.\n\nConfirm karne ke liye store ka poora naam type karein: "'+store.name+'"');
     if(typedName===null) return;
     if(typedName.trim() !== store.name){ uiAlert('Naam match nahi hua. Store delete nahi hua.'); return; }
     const deletedStoreId = store.id;
@@ -5969,7 +6022,7 @@ function attachHandlers(){
       const diffToMonday = (day===0? 6 : day-1);
       const monday = new Date(d);
       monday.setDate(d.getDate()-diffToMonday);
-      reportFrom = monday.toISOString().slice(0,10);
+      reportFrom = localYmd(monday);
       reportTo = today();
     } else {
       reportFrom = ''; reportTo = '';
