@@ -374,11 +374,11 @@ function trySetSetting(key, val){
   return true;
 }
 
-async function wipeStoreCloud(){
+async function wipeStoreCloud(storeId = currentStoreId){
   // firestore rules: business collections + counters + auditLog = owner delete OK (list allowed);
   // 'meta' collection LIST is NOT allowed by rules, isliye meta/settings aur meta/counters ko seedha doc-ref se delete karte hain.
   if(currentUserRole!=='owner') throw new Error('Sirf Owner reset kar sakta hai.');
-  const base = fbDb.collection('stores').doc(currentStoreId);
+  const base = fbDb.collection('stores').doc(storeId);
   const failed = [];
   const wipeCol = async (name)=>{
     try{
@@ -1771,7 +1771,7 @@ function renderOwnerStorePickerHTML(){
   return `
     <div class="sub">Namaste, ${esc(currentUserName||'Owner')} 👋 — Apna store chuniye</div>
     <div style="display:grid;gap:8px;margin-top:10px">
-      ${STORES.map(s=>`<button class="btn outline" data-selectstore="${s.id}" style="text-align:left">🏬 ${esc(s.name)}</button>`).join('') || '<div class="sub">Abhi koi store nahi hai.</div>'}
+      ${STORES.map(s=>`<div style="display:flex;gap:6px"><button class="btn outline" data-selectstore="${s.id}" style="text-align:left;flex:1">🏬 ${esc(s.name)}</button><button class="btn danger sm" data-removestore="${s.id}" title="Store hamesha ke liye hatayein">🗑</button></div>`).join('') || '<div class="sub">Abhi koi store nahi hai.</div>'}
     </div>
     <div style="margin-top:16px;border-top:1px solid #eee;padding-top:12px">
       <button class="btn sm" id="showNewStoreFormBtn">+ Naya Store Banayein</button>
@@ -1918,6 +1918,7 @@ function attachAuthHandlers(){
     hideAuthScreen();
     await loadData();
   });
+  document.querySelectorAll('[data-removestore]').forEach(b=>b.onclick=()=>removeStore(b.dataset.removestore, b));
   const showNewBtn=document.getElementById('showNewStoreFormBtn');
   if(showNewBtn) showNewBtn.onclick=()=>{
     const box=document.getElementById('newStoreFormBox');
@@ -1969,6 +1970,48 @@ function wireNewStoreForm(){
     }
   };
 }
+// Delete se pehle us store ka poora cloud data backup file me
+async function downloadStoreBackup(store){
+  const base = fbDb.collection('stores').doc(store.id), out = {};
+  for(const name of SYNCED_COLLECTIONS){
+    const snap = await base.collection(name).get({source:'server'});
+    out[name] = []; snap.forEach(d=>out[name].push(d.data()));
+  }
+  const meta = await base.collection('meta').doc('settings').get({source:'server'});
+  Object.assign(out, meta.exists ? meta.data() : {settings:{}});
+  const url = URL.createObjectURL(new Blob([JSON.stringify(out, null, 2)], {type:'application/json'}));
+  const a = document.createElement('a');
+  a.href = url; a.download = 'deleted-store-'+store.name.replace(/[^\p{L}\p{M}\p{N}]+/gu,'-')+'-'+today()+'.json';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+async function removeStore(storeId, btn){
+  const store = STORES.find(s=>s.id===storeId);
+  if(!store || currentUserRole!=='owner') return;
+  if(STORES.length<2){ uiAlert('Yeh aapka aakhri store hai, ise delete nahi kar sakte.'); return; }
+  if(!navigator.onLine){ uiAlert('Store delete karne ke liye internet chahiye.'); return; }
+  const typed = await uiPrompt('"'+store.name+'" store HAMESHA ke liye delete hoga — bill, stock, customer, sab. Wapas nahi aayega.\n\nDoosre devices par yeh store khula ho to pehle band karein.\n\nConfirm karne ke liye store ka naam type karein: '+store.name);
+  if(typed===null) return;
+  if(typed.trim() !== String(store.name).trim()){ uiAlert('Naam match nahi hua. Kuch delete nahi hua.'); return; }
+  btn.disabled = true; btn.textContent = '⏳';
+  try{
+    await downloadStoreBackup(store);
+    await wipeStoreCloud(storeId);
+    const mgrs = await fbDb.collection('users').get({source:'server'});
+    const mine = []; mgrs.forEach(d=>{ const u=d.data(); if(u.role==='manager' && u.storeId===storeId) mine.push(d.id); });
+    for(const id of mine) await fbDb.collection('users').doc(id).delete();
+    await fbDb.collection('stores').doc(storeId).delete();
+    try{ localStorage.removeItem('hills_erp_shopdata_'+storeId); }catch(e){}
+    STORES = STORES.filter(s=>s.id!==storeId);
+    renderAuthScreen();
+    uiAlert('"'+store.name+'" delete ho gaya. Backup file Downloads me hai.');
+  }catch(e){
+    console.error('Store delete failed:', e);
+    btn.disabled = false; btn.textContent = '🗑';
+    uiAlert('Store poora delete nahi hua: '+((e&&e.message)||e)+'\nInternet check karke dobara 🗑 dabayein.');
+  }
+}
+
 function logoutStore(){
   detachAllCloudListeners();
   currentStoreId = null;
